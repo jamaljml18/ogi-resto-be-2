@@ -1,0 +1,37 @@
+[package]
+name = "ogi-resto-backend"
+version = "1.0.0"
+edition = "2021"
+description = "Backend API Ogi Resto Catering (migrated from Express.js to Rust/Axum)"
+
+[lib]
+name = "ogi_resto_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ogi-resto-backend"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+dotenvy = "0.15"
+hex = "0.4"
+hmac = "0.12"
+http = "1.1"
+percent-encoding = "2.3"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"

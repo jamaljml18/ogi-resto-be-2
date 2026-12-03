@@ -1,0 +1,4 @@
+/target
+.env
+data/store.json
+*.log

@@ -1,0 +1,1083 @@
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+};
+use hmac::{Hmac, Mac};
+use http_body_util::BodyExt;
+use ogi_resto_backend::{
+    auth::AuthConfig,
+    csv_util::{format_rupiah_id, sanitize_for_csv},
+    db::{Db, DbConfig},
+    identity::{exact_identity_pattern, normalize_company},
+    kasbon::{employee_key, period_bounds},
+    payment_history::parse_bayar_caption,
+    server::{build_router, AppState},
+    whatsapp_webhook::WhatsappConfig,
+};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn temp_store_path() -> PathBuf {
+    std::env::temp_dir().join(format!("ogi-rust-test-{}.json", Uuid::new_v4().simple()))
+}
+
+struct TestApp {
+    router: axum::Router,
+    store_path: PathBuf,
+    auth: AuthConfig,
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.store_path);
+    }
+}
+
+fn create_test_app() -> TestApp {
+    let store_path = temp_store_path();
+    let auth = AuthConfig {
+        admin_user: "ogi".into(),
+        admin_pass: "secret123".into(),
+        token_secret: "jwt-secret-key-for-tests".into(),
+    };
+    let db = Db::new(DbConfig {
+        supabase_url: String::new(),
+        supabase_key: String::new(),
+        vercel: false,
+        store_path: store_path.clone(),
+    });
+    let whatsapp = WhatsappConfig {
+        verify_token: "wa-verify-tok".into(),
+        app_secret: "wa-app-secret".into(),
+        phone_number_id: "1234567890".into(),
+    };
+    let state = Arc::new(AppState {
+        db,
+        auth: auth.clone(),
+        whatsapp,
+    });
+    TestApp {
+        router: build_router(state),
+        store_path,
+        auth,
+    }
+}
+
+async fn send_json(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    });
+    (status, headers, parsed)
+}
+
+#[test]
+fn unit_identity_kasbon_csv_and_caption() {
+    assert_eq!(normalize_company("  pt   bmt "), "PT BMT");
+    assert_eq!(
+        normalize_company("PT. Bright Mobile Telecommuncation"),
+        "PT BMT"
+    );
+    assert_eq!(
+        normalize_company("PT Bright Mobile Telecommunications"),
+        "PT BMT"
+    );
+    assert_eq!(normalize_company("PT Contoh"), "PT Contoh");
+
+    assert_eq!(exact_identity_pattern("PT (A+B)."), r"^PT \(A\+B\)\.$");
+
+    assert_eq!(sanitize_for_csv("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+    assert_eq!(sanitize_for_csv("+123"), "'+123");
+    assert_eq!(sanitize_for_csv("Budi"), "Budi");
+    assert_eq!(format_rupiah_id(15000), "15.000");
+    assert_eq!(format_rupiah_id(1250000), "1.250.000");
+
+    let dec = period_bounds(Some("12"), Some("2026")).unwrap();
+    assert_eq!(dec.period, "2026-12-01");
+    assert_eq!(dec.next_month, "2027-01-01");
+    assert!(period_bounds(Some("13"), Some("2026")).is_err());
+
+    // Case-insensitive employee key consistency
+    assert_eq!(
+        employee_key("Hanan", "PT BMT", "HR"),
+        employee_key("  hanan ", "pt bmt", "hr")
+    );
+
+    let cap = parse_bayar_caption(Some("/bayar\nBudi Santoso\nPT Bright Mobile Telecommuncation\nProduksi")).unwrap().unwrap();
+    assert_eq!(cap["user_name"], "Budi Santoso");
+    assert_eq!(cap["company"], "PT BMT");
+    assert_eq!(cap["division"], "Produksi");
+    assert!(parse_bayar_caption(Some("halo biasa")).unwrap().is_none());
+    assert!(parse_bayar_caption(Some("/bayar\nhanya dua baris")).is_err());
+}
+
+#[tokio::test]
+async fn auth_and_public_endpoints() {
+    let app = create_test_app();
+
+    let (status, _, health) = send_json(&app.router, Method::GET, "/api/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+
+    let (status, _, days) = send_json(&app.router, Method::GET, "/api/days", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(days["days"].as_array().unwrap().len(), 7);
+
+    let (status, _, menu_res) =
+        send_json(&app.router, Method::GET, "/api/menu?day=Senin", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let menus = menu_res["menus"].as_array().unwrap();
+    assert_eq!(menus.len(), 47);
+    assert_eq!(menus[0]["id"], "m-1");
+    assert_eq!(menus[0]["category"], "Karbohidrat");
+
+    // Wrong login
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "ogi", "password": "wrong" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Valid login
+    let (status, _, login) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/admin/login",
+        None,
+        Some(json!({ "username": "ogi", "password": "secret123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = login["token"].as_str().unwrap();
+
+    // Query token must be rejected
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::GET,
+        &format!("/api/admin/session?token={token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Bearer token accepted
+    let (status, _, sess) =
+        send_json(&app.router, Method::GET, "/api/admin/session", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sess["user"]["username"], "ogi");
+
+    // Expired token rejected
+    let expired = app.auth.generate_token_with_exp("ogi", 1_000);
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/session",
+        Some(&expired),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cash_waiting_flow_and_whatsapp_webhook_settlement() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // Submit Cash order with tampered price (should be ignored; m-1=5000, m-21=8000)
+    let client_token = "a".repeat(64);
+    let (status, _, created) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Budi Santoso",
+            "company": "PT Bright Mobile Telecommuncation",
+            "division": "Produksi",
+            "location": "Office",
+            "items": [
+                { "id": "m-1", "qty": 2, "price": 1 },
+                { "id": "m-21", "qty": 1, "price": 1 }
+            ],
+            "totalPrice": 3,
+            "orderDay": "Senin",
+            "orderDate": "2026-12-03",
+            "paymentMethod": "Cash",
+            "paymentToken": client_token,
+            "notes": "=SUM(1,2)"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let ord = &created["order"];
+    assert_eq!(ord["total_price"], 18000);
+    assert_eq!(ord["company"], "PT BMT");
+    assert_eq!(ord["notes"], "'=SUM(1,2)");
+    assert_eq!(ord["payment_status"], "waiting");
+    let order_number = ord["order_number"].as_str().unwrap().to_string();
+
+    // Idempotent retry with same paymentToken returns same order
+    let (status, _, retry) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Budi Santoso",
+            "company": "PT BMT",
+            "division": "Produksi",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 2 }],
+            "orderDay": "Senin",
+            "orderDate": "2026-12-03",
+            "paymentMethod": "Cash",
+            "paymentToken": client_token
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(retry["order"]["order_number"], order_number);
+
+    // Duplicate waiting identity with different token -> 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "budi santoso",
+            "company": "pt bmt",
+            "division": "PRODUKSI",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "paymentMethod": "Cash",
+            "paymentToken": "b".repeat(64)
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Capability polling -> waiting + no-store
+    let (status, headers, poll) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders/payment-status",
+        None,
+        Some(json!({ "orderNumber": order_number, "token": client_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(poll["status"], "waiting");
+
+    // Admin sees waiting payment
+    let (status, _, wait_list) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/waiting-payments?page=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(wait_list["payments"].as_array().unwrap().len(), 1);
+
+    // Meta webhook verify
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wa-verify-tok&hub.challenge=CHAL123")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"CHAL123");
+
+    // Meta webhook POST settles waiting payment automatically
+    let webhook_payload = json!({
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "changes": [{
+                "field": "messages",
+                "value": {
+                    "metadata": { "phone_number_id": "1234567890" },
+                    "messages": [{
+                        "id": "wamid.test1",
+                        "type": "image",
+                        "image": {
+                            "id": "img-1",
+                            "caption": "/bayar\nbudi santoso\npt bmt\nproduksi"
+                        }
+                    }]
+                }
+            }]
+        }]
+    })
+    .to_string();
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"wa-app-secret").unwrap();
+    mac.update(webhook_payload.as_bytes());
+    let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/webhooks/whatsapp")
+        .header("x-hub-signature-256", &sig)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(webhook_payload.clone()))
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let counts: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(counts["saved"], 1);
+
+    // Duplicate delivery -> duplicates: 1
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/webhooks/whatsapp")
+        .header("x-hub-signature-256", &sig)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(webhook_payload))
+        .unwrap();
+    let resp2 = app.router.clone().oneshot(req2).await.unwrap();
+    let counts2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(counts2["duplicates"], 1);
+
+    // Polling now shows paid!
+    let (status, _, poll2) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders/payment-status",
+        None,
+        Some(json!({ "orderNumber": order_number, "token": client_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll2["status"], "paid");
+}
+
+#[tokio::test]
+async fn kasbon_editing_and_csv_exports() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // Create Kasbon order
+    let (status, _, created) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Hanan",
+            "company": "PT BMT",
+            "division": "IT",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }, { "id": "m-45", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-03",
+            "paymentMethod": "Kasbon"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let order_number = created["order"]["order_number"].as_str().unwrap().to_string();
+    assert_eq!(created["order"]["total_price"], 5000);
+
+    // Edit order items -> revision 1 -> 2
+    let (status, headers, edit_data) = send_json(
+        &app.router,
+        Method::GET,
+        &format!("/api/admin/orders/{order_number}/edit"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(edit_data["order"]["revision"], 1);
+
+    let (status, _, edited) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/orders/{order_number}/items"),
+        Some(&token),
+        Some(json!({
+            "revision": 1,
+            "items": [
+                { "id": "m-1", "qty": 2, "expectedPrice": 5000 },
+                { "id": "m-21", "qty": 1, "expectedPrice": 8000 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(edited["order"]["total_price"], 18000);
+    assert_eq!(edited["order"]["revision"], 2);
+
+    // Stale revision -> 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/orders/{order_number}/items"),
+        Some(&token),
+        Some(json!({
+            "revision": 1,
+            "items": [{ "id": "m-1", "qty": 1, "expectedPrice": 5000 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Kasbon report & mark paid
+    let (status, _, kasbon) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ek = kasbon["rows"][0]["employeeKey"].as_str().unwrap().to_string();
+    assert_eq!(kasbon["rows"][0]["totalKasbon"], 18000);
+
+    let (status, _, paid) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/kasbon/payments",
+        Some(&token),
+        Some(json!({ "month": 12, "year": 2026, "employeeKey": ek, "isPaid": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paid["payment"]["is_paid"], true);
+
+    // Editing a paid kasbon order must be rejected with 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/orders/{order_number}/items"),
+        Some(&token),
+        Some(json!({
+            "revision": 2,
+            "items": [{ "id": "m-1", "qty": 1, "expectedPrice": 5000 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Export Orders CSV (grouped) & Kasbon CSV
+    let (status, headers, csv_val) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders/export-csv?groupBy=customer_day&date=2026-12-03",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Ringkas_2026-12-03.csv"));
+    let csv_str = csv_val.as_str().unwrap();
+    assert!(csv_str.starts_with('\u{FEFF}'));
+    assert!(csv_str.contains("Total Kasbon (Rp)"));
+
+    let (status, _, kcsv) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon/export-csv?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let kcsv_str = kcsv.as_str().unwrap();
+    assert!(kcsv_str.starts_with('\u{FEFF}'));
+    assert!(kcsv_str.contains("Kasbon (Rp 18.000)"));
+    assert!(kcsv_str.contains("Sudah bayar"));
+}
+
+#[tokio::test]
+async fn menus_crud_and_payment_history_crud() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // Create menu
+    let (status, _, created) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/admin/menus",
+        Some(&token),
+        Some(json!({
+            "name": "Rendang Sapi",
+            "price": 12000,
+            "category": "Lauk",
+            "schedules": { "Senin": true, "Selasa": false }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let menu_id = created["menu"]["id"].as_str().unwrap().to_string();
+
+    // Update schedules route
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/menus/schedules",
+        Some(&token),
+        Some(json!({ "schedules": { menu_id.clone(): { "Senin": false, "Selasa": true } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Update menu
+    let (status, _, upd) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/menus/{menu_id}"),
+        Some(&token),
+        Some(json!({ "name": "Rendang Spesial", "price": 15000, "category": "Lauk" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upd["menu"]["name"], "Rendang Spesial");
+
+    // Delete menu
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/menus/{menu_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Manual payment history create / list / update / delete
+    let (status, _, created_hp) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/admin/history-payments",
+        Some(&token),
+        Some(json!({
+            "user_name": "Siti",
+            "company": "pt bmt",
+            "division": "Finance",
+            "payment_date": "2026-12-03"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let hp_id = created_hp["payment"]["id"].as_i64().unwrap();
+    assert_eq!(created_hp["payment"]["company"], "PT BMT");
+
+    let (status, _, list_hp) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/history-payments?page=1&month=12&year=2026&company=PT+BMT",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_hp["payments"].as_array().unwrap().len(), 1);
+
+    let (status, _, upd_hp) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/history-payments/{hp_id}"),
+        Some(&token),
+        Some(json!({
+            "user_name": "Siti Aisyah",
+            "company": "PT BMT",
+            "division": "Finance",
+            "payment_date": "2026-12-03"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upd_hp["payment"]["user_name"], "Siti Aisyah");
+
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/history-payments/{hp_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, list_after) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/history-payments?page=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_after["payments"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn fail_closed_guards_and_manual_waiting_settlement() {
+    // 1. Unconfigured auth returns 503 on login
+    let store_path = temp_store_path();
+    let state = Arc::new(AppState {
+        db: Db::new(DbConfig {
+            supabase_url: String::new(),
+            supabase_key: String::new(),
+            vercel: false,
+            store_path: store_path.clone(),
+        }),
+        auth: AuthConfig {
+            admin_user: String::new(),
+            admin_pass: String::new(),
+            token_secret: String::new(),
+        },
+        whatsapp: WhatsappConfig::default(),
+    });
+    let router = build_router(state);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "ogi", "password": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let _ = std::fs::remove_file(&store_path);
+
+    // 2. Public Supabase key (sb_publishable_) rejected with 503
+    let auth = AuthConfig {
+        admin_user: "ogi".into(),
+        admin_pass: "secret".into(),
+        token_secret: "tok-secret".into(),
+    };
+    let pub_state = Arc::new(AppState {
+        db: Db::new(DbConfig {
+            supabase_url: "https://example.supabase.co".into(),
+            supabase_key: "sb_publishable_dummy".into(),
+            vercel: false,
+            store_path: temp_store_path(),
+        }),
+        auth: auth.clone(),
+        whatsapp: WhatsappConfig::default(),
+    });
+    let pub_router = build_router(pub_state);
+    let token = auth.generate_token("ogi");
+    let (status, _, err) = send_json(
+        &pub_router,
+        Method::GET,
+        "/api/admin/waiting-payments",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err["error"].as_str().unwrap().contains("key publik"));
+
+    // 3. Vercel refuses local store
+    let vercel_state = Arc::new(AppState {
+        db: Db::new(DbConfig {
+            supabase_url: String::new(),
+            supabase_key: String::new(),
+            vercel: true,
+            store_path: temp_store_path(),
+        }),
+        auth: auth.clone(),
+        whatsapp: WhatsappConfig::default(),
+    });
+    let vercel_router = build_router(vercel_state);
+    let (status, _, _) = send_json(
+        &vercel_router,
+        Method::GET,
+        "/api/admin/waiting-payments",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 4. Manual admin pay & delete + idempotency + conflict
+    let app = create_test_app();
+    let tok = app.auth.generate_token("ogi");
+    let ctok = "c".repeat(64);
+    let (status, _, c1) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Andi",
+            "company": "PT BMT",
+            "division": "QA",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "paymentMethod": "Cash",
+            "paymentToken": ctok
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let ord_num = c1["order"]["order_number"].as_str().unwrap().to_string();
+
+    // Admin delete -> deleted
+    let (status, _, del_res) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/waiting-payments/{ord_num}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del_res["status"], "deleted");
+
+    // Opposite action (pay after delete) -> 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/admin/waiting-payments/{ord_num}/pay"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Same action (delete again) -> idempotent 200
+    let (status, _, del_again) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/waiting-payments/{ord_num}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del_again["status"], "deleted");
+
+    // Polling reports deleted
+    let (status, _, poll) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders/payment-status",
+        None,
+        Some(json!({ "orderNumber": ord_num, "token": ctok })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll["status"], "deleted");
+}
+
+#[tokio::test]
+async fn edit_order_customer_name_updates_history_and_csv() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // 1. Create Kasbon order with a typo in customer name
+    let (status, _, created) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Budy Santoso",
+            "company": "PT BMT",
+            "division": "Finance",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-03",
+            "paymentMethod": "Kasbon"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let order_number = created["order"]["order_number"].as_str().unwrap().to_string();
+
+    // 2. Empty customer name -> 400
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/api/admin/orders/{order_number}/customer"),
+        Some(&token),
+        Some(json!({ "revision": 1, "userName": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Rename customer via PATCH /customer -> revision 1 -> 2
+    let (status, _, renamed) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/api/admin/orders/{order_number}/customer"),
+        Some(&token),
+        Some(json!({ "revision": 1, "userName": "  Budi Santoso  " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["order"]["user_name"], "Budi Santoso");
+    assert_eq!(renamed["order"]["revision"], 2);
+    assert_eq!(renamed["order"]["total_price"], 5000);
+
+    // 4. Stale revision -> 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/api/admin/orders/{order_number}/customer"),
+        Some(&token),
+        Some(json!({ "revision": 1, "userName": "Budi Lain" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5. Update both customer name and menu items via PUT /items -> revision 2 -> 3
+    let (status, _, combined) = send_json(
+        &app.router,
+        Method::PUT,
+        &format!("/api/admin/orders/{order_number}/items"),
+        Some(&token),
+        Some(json!({
+            "revision": 2,
+            "userName": "Budi S.",
+            "items": [{ "id": "m-1", "qty": 2, "expectedPrice": 5000 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(combined["order"]["user_name"], "Budi S.");
+    assert_eq!(combined["order"]["total_price"], 10000);
+    assert_eq!(combined["order"]["revision"], 3);
+
+    // 6. Verify Riwayat Pesanan & Laporan CSV (detailed + grouped) reflect updated name
+    let (status, _, history) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders?date=2026-12-03",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["orders"][0]["user_name"], "Budi S.");
+    assert_eq!(history["groupedOrders"][0]["user_name"], "Budi S.");
+
+    let (status, _, csv_detail) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders/export-csv?date=2026-12-03",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csv_detail_str = csv_detail.as_str().unwrap();
+    assert!(csv_detail_str.contains("\"Budi S.\""));
+    assert!(!csv_detail_str.contains("Budy Santoso"));
+
+    let (status, _, csv_grouped) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders/export-csv?groupBy=customer_day&date=2026-12-03",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(csv_grouped.as_str().unwrap().contains("\"Budi S.\""));
+
+    // 7. Paid Kasbon period blocks customer name change -> 409
+    let (status, _, kasbon) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ek = kasbon["rows"][0]["employeeKey"].as_str().unwrap().to_string();
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/kasbon/payments",
+        Some(&token),
+        Some(json!({ "month": 12, "year": 2026, "employeeKey": ek, "isPaid": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/api/admin/orders/{order_number}/customer"),
+        Some(&token),
+        Some(json!({ "revision": 3, "userName": "Budi Baru" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn rename_kasbon_customer_updates_all_period_orders_and_blocks_paid() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // Create 2 Kasbon orders in Dec 2026 for same employee with typo
+    for day in ["2026-12-03", "2026-12-04"] {
+        let (status, _, _) = send_json(
+            &app.router,
+            Method::POST,
+            "/api/orders",
+            None,
+            Some(json!({
+                "userName": "Rizki Pratama Typo",
+                "company": "PT BMT",
+                "division": "IT",
+                "location": "Office",
+                "items": [{ "id": "m-1", "qty": 1 }],
+                "orderDay": "Kamis",
+                "orderDate": day,
+                "paymentMethod": "Kasbon"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    let (status, _, kasbon_before) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let old_key = kasbon_before["rows"][0]["employeeKey"].as_str().unwrap().to_string();
+
+    // Rename employee across the period
+    let (status, _, renamed) = send_json(
+        &app.router,
+        Method::PATCH,
+        "/api/admin/kasbon/customer",
+        Some(&token),
+        Some(json!({
+            "month": 12,
+            "year": 2026,
+            "employeeKey": old_key,
+            "userName": "  Rizki Pratama  "
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["updatedCount"], 2);
+    assert_eq!(renamed["userName"], "Rizki Pratama");
+    let new_key = renamed["employeeKey"].as_str().unwrap().to_string();
+
+    // Verify Kasbon, Kasbon CSV, and Orders history all show updated name
+    let (status, _, kasbon_after) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kasbon_after["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(kasbon_after["rows"][0]["userName"], "Rizki Pratama");
+    assert_eq!(kasbon_after["rows"][0]["totalKasbon"], 10000);
+
+    let (status, _, kcsv) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon/export-csv?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(kcsv.as_str().unwrap().contains("\"Rizki Pratama\""));
+
+    let (status, _, orders_after) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(orders_after["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|o| o["user_name"] == "Rizki Pratama"));
+
+    // Mark Kasbon paid -> further rename must return 409
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/kasbon/payments",
+        Some(&token),
+        Some(json!({ "month": 12, "year": 2026, "employeeKey": new_key, "isPaid": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        "/api/admin/kasbon/customer",
+        Some(&token),
+        Some(json!({
+            "month": 12,
+            "year": 2026,
+            "employeeKey": new_key,
+            "userName": "Rizki Baru"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

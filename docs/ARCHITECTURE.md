@@ -1,146 +1,184 @@
-# Dokumentasi Arsitektur, Komunikasi, & Struktur Data Ogi Resto
+# Dokumentasi Arsitektur, Komunikasi, & Struktur Data Ogi Resto (v6)
 
-Dokumen ini menjelaskan arsitektur teknis menyeluruh sistem katering **Ogi Resto** yang terdiri atas tiga komponen sejajar:
+Dokumen ini menjelaskan arsitektur teknis menyeluruh sistem katering **Ogi Resto v6** yang terdiri atas empat komponen sejajar:
 
-- **`frontend/`** — Aplikasi web pelanggan & portal admin berbasis **Next.js 16.5 (App Router) + React 19**.
+- **`frontend/`** — Aplikasi web pelanggan & portal admin berbasis **Next.js 16.5 (App Router, Static Export) + React 19**.
 - **`backend/`** — Server HTTP REST API berbasis **Rust (Axum 0.7 + Tokio + Reqwest)**.
-- **`whatsapp-bot/`** — Worker independen berbasis **Node.js 22+ & Baileys** untuk membaca laporan bukti pembayaran (`/bayar`) di grup WhatsApp.
+- **`whatsapp-bot/`** — Worker independen berbasis **Node.js 22+ & Baileys v7** untuk membaca foto bukti pembayaran (`/bayar`) melalui **chat pribadi WhatsApp** (`+62 851-8170-0991`).
+- **`ml/`** — Pipeline batch **Machine Learning tradisional** berbasis **Python 3.10+** (*K-Means RFM* untuk segmentasi pelanggan, serta *Popularity Baseline*, *Item-Based Collaborative Filtering*, dan *Implicit ALS* untuk rekomendasi menu).
 
 ---
 
 ## 1. Gambaran Arsitektur Sistem Menyeluruh
 
-Browser pelanggan dan admin **tidak pernah** berkomunikasi langsung dengan Supabase maupun menyimpan `service_role` key. Seluruh permintaan web melewati Backend Rust. Sementara itu, WhatsApp Bot berjalan sebagai proses worker terpisah yang memanggil RPC PostgreSQL Supabase secara langsung menggunakan `service_role` key yang sama.
+Browser pelanggan dan admin **tidak pernah** menyimpan `service_role` key ataupun mengakses tabel bisnis Supabase secara langsung. Browser hanya memanggil endpoint publik **Supabase Auth** (`anon` key) untuk OAuth Google PKCE, reset password, refresh token, dan logout; sementara seluruh operasi data bisnis (profil, riwayat pesanan, checkout, rekomendasi, dan portal admin) melewati **Backend Rust**. Worker **WhatsApp Bot** dan **Pipeline ML Python** berjalan sebagai proses terpisah yang berkomunikasi langsung ke **Supabase PostgreSQL** menggunakan `service_role` key server-side.
 
 ```mermaid
 flowchart LR
     subgraph Client["Browser (HP / Desktop)"]
-        CustUI["Halaman Pelanggan (/)"]
-        AdminUI["Portal Admin (/ogi)"]
+        CustUI["Halaman Pelanggan (/)\nAuth, Menu, Riwayat"]
+        AdminUI["Portal Admin (/ogi)\n6 Tab + Analitik ML"]
     end
 
     subgraph FE["Frontend (Next.js 16.5 / Static Export)"]
-        Views["Views (React UI)"]
+        Views["Views (React UI + Buku 3D)"]
         Presenters["Presenters (React Hooks)"]
-        Models["Models (apiClient & Domain)"]
+        Models["Models (apiClient & customerAuthModel)"]
         Views <--> Presenters
         Presenters <--> Models
     end
 
+    subgraph AuthCloud["Autentikasi Eksternal"]
+        Google["Google OAuth 2.0"]
+        SupaAuth["Supabase Auth (/auth/v1/*)"]
+        Google <--> SupaAuth
+    end
+
     subgraph BE["Backend API (Rust / Axum :5000)"]
-        Router["Axum Router + CORS + Body Limit 1MB"]
-        Auth["HMAC-SHA256 Bearer Auth"]
-        Domain["Domain Logic (Pricing, Kasbon, Grouping, CSV, Identity)"]
-        DbLayer["Db Abstraction (Supabase PostgREST / Local JSON Mutex)"]
-        Router --> Auth --> Domain --> DbLayer
+        Router["Axum Router + CORS + Limit 1MB"]
+        AuthLayer["RequireAdmin (HMAC) & RequireCustomer (Supabase JWT)"]
+        Domain["Domain (Pricing, Customers, Kasbon, Grouping, CSV, ML Store)"]
+        DbLayer["Db Abstraction (Supabase PostgREST/RPC / Local JSON)"]
+        Router --> AuthLayer --> Domain --> DbLayer
     end
 
     subgraph DB["Penyimpanan Data"]
-        Supabase[("Supabase PostgreSQL\nPostgREST + RPC + RLS")]
-        LocalJson[("data/store.json\n(Mode Dev Lokal)")]
+        Supabase[("Supabase PostgreSQL\nMigrasi 001-012 + RPC + RLS")]
+        LocalJson[("data/store.json\n(Mode Dev/Test Lokal)")]
     end
 
-    subgraph WA["Otomatisasi Pembayaran WhatsApp"]
-        WAGroup["Grup WhatsApp Ogi Resto"]
-        WABot["whatsapp-bot (Baileys Worker)\nAntrean Terenkripsi AES-256-GCM"]
-        MetaWH["Meta Cloud API Webhook (Opsional)"]
-        WAGroup --> WABot
-        WAGroup -.-> MetaWH
+    subgraph WA["Pembayaran WhatsApp Pribadi"]
+        WAPriv["Chat Pribadi +62 851-8170-0991"]
+        WABot["whatsapp-bot (Baileys v7)\nPairing Code + AES-256-GCM Queue"]
+        WAPriv --> WABot
+    end
+
+    subgraph ML["Batch ML Pipeline (Python 3.10+)"]
+        MLPipe["ogi_ml (RFM K-Means, Item-CF, ALS)\nPublikasi Atomik ke ml_*"]
     end
 
     CustUI --> Views
     AdminUI --> Views
-    Models -- "HTTP/JSON + Bearer Token" --> Router
+    Models -- "OAuth PKCE / Reset / Refresh (anon key)" --> SupaAuth
+    Models -- "HTTP/JSON + Bearer JWT" --> Router
+    AuthLayer -- "Verifikasi JWT (/auth/v1/user)" --> SupaAuth
     DbLayer -- "HTTPS + service_role" --> Supabase
-    DbLayer -. "Fallback Dev" .-> LocalJson
+    DbLayer -. "Fallback Dev/Test" .-> LocalJson
     WABot -- "HTTPS RPC record_payment_and_settle_waiting" --> Supabase
-    MetaWH -- "POST /api/webhooks/whatsapp\n(HMAC X-Hub-Signature-256)" --> Router
+    MLPipe -- "Batch Read orders / Write ml_*" --> Supabase
 ```
 
-### Prinsip Desain Utama
-1. **Otoritas Harga & Status di Server**: Total harga keranjang di browser hanya pratinjau (*preview*). Backend selalu menghitung ulang seluruh harga item berdasarkan tabel `menus` yang aktif.
-2. **Fail-Closed Security**: Ketika `SUPABASE_URL` terkonfigurasi, backend menolak memakai key publik (`anon` / `sb_publishable_`) dan wajib memakai `service_role` / secret key. Di lingkungan `VERCEL`, fallback `data/store.json` otomatis dinonaktifkan.
-3. **Pemisahan Alur Pembayaran**:
-   - **Kasbon** → masuk langsung ke `orders` dan otomatis terhitung dalam **Kasbon Bulanan**.
-   - **Cash / Transfer** → masuk terlebih dahulu ke `waiting_payments` sampai dikonfirmasi oleh laporan `/bayar` di grup WhatsApp atau tombol **Bayar** di portal admin, lalu dipindahkan secara atomik ke `orders`.
-4. **Normalisasi Identitas**: Pencocokan identitas (`user_name`, `company`, `division`) bersifat *case-insensitive* dan mengabaikan spasi berlebih. Nama perusahaan `PT BMT` beserta variasi ejaan `PT Bright Mobile Telecommunication(s)` diseragamkan otomatis menjadi **`PT BMT`**.
+### Prinsip Desain Utama (v6)
+1. **Autentikasi Terverifikasi & Pemisahan Hak Akses**:
+   - Password pelanggan 100% dikelola oleh **Supabase Auth**. Login *username* di-resolve aman di sisi server (`POST /api/customer/auth/login`) tanpa membocorkan email.
+   - Pelanggan (`RequireCustomer`) terisolasi ketat: hanya dapat membaca/mengubah profil serta riwayat pesanan miliknya sendiri, dan ditolak mengakses `/api/admin/*` (`401`/`403`).
+   - Admin (`/ogi`, `RequireAdmin`) memakai token stateless HMAC-SHA256 terpisah; akun pelanggan tidak pernah memperoleh hak admin.
+2. **Otoritas Identitas, Harga, & Status di Server**:
+   - Total harga keranjang di browser hanya pratinjau. Backend selalu menghitung ulang harga dari tabel `menus`.
+   - Saat `REQUIRE_CUSTOMER_AUTH_FOR_CHECKOUT=true`, checkout memakai `customer_id` dan profil terverifikasi dari JWT, serta menolak manipulasi `customer_id` dari payload (`403`).
+3. **Fail-Closed Security**:
+   - Ketika `SUPABASE_URL` terkonfigurasi, backend wajib memakai `service_role` / secret key (menolak kunci publik `anon`/`sb_publishable_`).
+   - Seluruh tabel operasional dan ML mengaktifkan RLS (*Row Level Security*) dengan pencabutan akses `PUBLIC`, `anon`, dan `authenticated`.
+4. **Pemisahan Alur Pembayaran**:
+   - **Kasbon** → masuk langsung ke `orders` dan terhitung dalam **Kasbon Bulanan**.
+   - **Cash / Transfer** → masuk ke `waiting_payments` sampai dikonfirmasi oleh foto + caption 4 baris `/bayar` di chat pribadi WhatsApp `+62 851-8170-0991` (atau tombol **Bayar** admin), lalu dipindahkan secara atomik ke `orders`.
+5. **Kompatibilitas Data Lama & Normalisasi Identitas**:
+   - Kolom `customer_id` pada tabel transaksi bersifat *nullable* agar transaksi v5 tetap terbaca utuh. Pemetaan historis dilakukan eksplisit dan tertelusuri lewat `customer_legacy_mappings` (tidak menggabungkan nama ambigu secara otomatis).
+   - Normalisasi nama perusahaan (`PT Bright Mobile Telecommunication(s)` / `pt bmt`) diseragamkan menjadi **`PT BMT`**.
 
 ---
 
 ## 2. Arsitektur Frontend (`frontend/`)
 
-Frontend menerapkan pola **MVP (Model–View–Presenter)** di dalam `app/` agar logika jaringan, perhitungan bisnis, dan state terpisah bersih dari komponen tampilan.
+Frontend menerapkan pola **MVP (Model–View–Presenter)** di dalam `app/` dan dibangun sebagai **Static Export** (`output: 'export'`, `trailingSlash: true`).
 
-### 2.1 Entry Points & Rendering
-- `app/layout.js` — Root layout, metadata, favicon (`public/favicon.svg`), dan font editorial (`Playfair Display`, `Plus Jakarta Sans`, `Outfit`).
-- `app/page.js` — Halaman utama pelanggan (termasuk pembuka `WelcomeIntro`, pemilihan hari, katalog menu, keranjang mengambang, checkout, dan pelacakan pembayaran).
-- `app/ogi/page.js` — Pintu masuk portal admin (membuka autentikasi & workspace admin 5 tab tanpa menampilkan `WelcomeIntro` atau popup pending pelanggan).
-- **Mode Deployment**:
-  - **Development** (`next dev`): meneruskan `/api/*` ke `http://localhost:5000/api/*` via rewrite.
-  - **Production / Static Export** (`next build` → `out/`): menghasilkan situs statis siap unggah ke Netlify atau Vercel dengan `NEXT_PUBLIC_API_URL` mengarah ke URL backend publik.
+### 2.1 Entry Points & Static Routes
+- `app/layout.js` — Root layout, metadata, dan tipografi (*Playfair Display*, *Plus Jakarta Sans*, *Outfit*).
+- `app/page.js` — Halaman pelanggan: gerbang autentikasi & profil, buku menu 3D, rekomendasi personal/populer, checkout terverifikasi, pelacakan pembayaran, serta halaman **Riwayat Pesanan & Matriks Kasbon**.
+- `app/auth/callback/page.js` — Callback klien `/auth/callback/` untuk pertukaran kode OAuth Google PKCE (`S256`) dan tautan verifikasi email.
+- `app/auth/reset/page.js` — Halaman klien `/auth/reset/` untuk menetapkan password baru melalui token recovery Supabase.
+- `app/ogi/page.js` — Portal admin `/ogi` dengan 6 tab workspace (termasuk **Analitik ML**).
 
 ### 2.2 Lapisan Models (`app/models/`)
 | File | Tanggung Jawab |
 | --- | --- |
-| `apiClient.js` | Wrapper `fetch` terpusat (`apiRequest`, `queryString`, `downloadCsv`), menyuntikkan header `Authorization: Bearer <token>`, menangani error JSON dan ekspor blob CSV. |
-| `authModel.js` | Login admin (`POST /auth/login`), validasi sesi (`GET /admin/session`), penyimpanan token di `localStorage`. |
-| `menuModel.js` | Pengambilan katalog harian publik (`GET /menu?day=...`) dan CRUD master menu + jadwal mingguan admin. |
-| `orderModel.js` | Submit pesanan (`POST /orders`), polling status pembayaran (`POST /orders/payment-status`), riwayat pesanan admin, edit menu (`PUT .../items`), edit nama pelanggan (`PATCH .../customer`), serta unduh CSV pesanan & kasbon. |
-| `orderEditModel.js` | Pemetaan item pesanan lama ke katalog aktif dan perhitungan preview subtotal/total sebelum disimpan. |
-| `kasbonModel.js` & `kasbonReportModel.js` | Laporan kasbon bulanan (`GET /admin/kasbon`), toggle pelunasan (`PUT /admin/kasbon/payments`), edit nama karyawan per periode (`PATCH /admin/kasbon/customer`), dan pembentuk matriks harian UI. |
-| `waitingPaymentsModel.js` | Daftar pesanan menunggu bayar (`GET /admin/waiting-payments`), konfirmasi bayar manual, dan hapus/batalkan. |
-| `paymentHistoryModel.js` | CRUD catatan riwayat pembayaran (`GET/POST/PUT/DELETE /admin/history-payments`). |
-| `cartModel.js` | Perhitungan keranjang, jumlah porsi, dan subtotal preview. |
-| `identityModel.js` | Kunci identitas harian (`orderDailyIdentity`) dan normalisasi daftar perusahaan/divisi unik. |
-| `dateModel.js` | Utilitas tanggal zona waktu `Asia/Jakarta` (WIB) yang aman untuk *hydration* static export. |
-| `initialData.js`, `paymentInfo.js`, `whatsappConfig.js` | Format Rupiah, daftar hari/kategori/preset, info rekening BCA (`0690595664` A/n Ogi Nur Saputra), dan URL grup WhatsApp pelanggan. |
+| `apiClient.js` | Wrapper `fetch` terpusat (`apiRequest`, `queryString`, `downloadCsv`), menyuntikkan header `Authorization: Bearer <token>`. |
+| `customerAuthModel.js` | Klien Supabase Auth sisi browser: PKCE `S256` + deduplikasi React Strict Mode (`inFlightPkceByCode`), proxy register/login username ke backend, reset password (`?redirect_to=`), refresh token, dan logout. |
+| `customerModel.js` | Klien endpoint profil (`/customer/me`, `/customer/profile`), riwayat pesanan (`/customer/orders`), rekomendasi (`/recommendations`, `/recommendations/events`), divisi, legacy mappings, & analitik ML admin. |
+| `authModel.js` | Login admin (`POST /auth/login`) dan validasi sesi admin (`GET /admin/session`). |
+| `menuModel.js`, `orderModel.js`, `orderEditModel.js`, `kasbonModel.js`, `kasbonReportModel.js`, `waitingPaymentsModel.js`, `paymentHistoryModel.js` | Model operasional katalog, pemesanan, edit pesanan, kasbon bulanan, waiting payments, dan riwayat pembayaran. |
+| `whatsappConfig.js`, `paymentInfo.js`, `cartModel.js`, `dateModel.js`, `identityModel.js`, `initialData.js` | Tautan WhatsApp pribadi (`https://wa.me/6285181700991`), formatter caption 4 baris, rekening BCA, tanggal WIB (`Asia/Jakarta`), dan helper Rupiah. |
 
 ### 2.3 Lapisan Presenters (`app/presenters/`)
 | Hook Presenter | Tanggung Jawab |
 | --- | --- |
-| `useCateringPresenter.js` | Koordinator utama: memuat katalog menu, sesi admin, filter pesanan, polling otomatis tab **Pesanan & CSV** setiap 5 detik, dan menggabungkan semua sub-presenter. |
-| `useOrderSchedulePresenter.js` | Mengelola mode hari (*Hari Ini* / *Besok* / *Pilih Tanggal*) mengikuti jam WIB secara live. |
-| `useCustomerOrderPresenter.js` | Mengelola keranjang, form checkout, generasi `paymentToken` 64-hex untuk idempotensi Cash, dan modal struk sukses. |
-| `usePendingPaymentPresenter.js` | Memulihkan status menunggu bayar dari `localStorage` (`ogi_waiting_payment`) dan menjalankan polling serial ke `POST /orders/payment-status`. |
-| `useOrderEditorPresenter.js` | Mengelola modal edit pesanan (nama pelanggan dan/atau menu), penjaga *double-save*, deteksi konflik `revision`, dan pengabaian respons sesi lama. |
-| `useKasbonPresenter.js` | Mengelola filter periode/perusahaan/divisi kasbon, toggle pelunasan, serta modal edit nama karyawan per periode (sekaligus me-refresh Riwayat Pesanan). |
-| `useWaitingPaymentsPresenter.js` | Mengelola pagination daftar menunggu bayar serta konfirmasi bayar/hapus oleh admin. |
-| `usePaymentHistoryPresenter.js` | Mengelola form tambah/edit, modal edit nama cepat di tabel, soft delete, dan filter draft/terapan. |
+| `useCustomerAuthPresenter.js` | Pemeriksaan sesi awal, penangkap hash `#access_token` recovery/signup pada `/`, auto-refresh token, simpan profil + toast konfirmasi, dan logout. |
+| `useCateringPresenter.js` | Koordinator utama katalog, filter admin, polling, dan integrasi seluruh sub-presenter. |
+| `useCustomerOrderPresenter.js` | Keranjang, atribusi item dari rekomendasi (`recommendationMeta`), form checkout berbasis profil terverifikasi, dan `paymentToken` 64-hex. |
+| `useOrderSchedulePresenter.js`, `usePendingPaymentPresenter.js`, `useOrderEditorPresenter.js`, `useKasbonPresenter.js`, `useWaitingPaymentsPresenter.js`, `usePaymentHistoryPresenter.js` | State jadwal hari WIB, polling pembayaran Cash, editor pesanan, matriks kasbon, waiting payments, dan riwayat pembayaran. |
 
 ### 2.4 Lapisan Views (`app/views/` & `app/views/admin/`)
-- **Pelanggan**: `WelcomeIntro`, `HeaderView`, `CulinaryHeroView`, `OrderModeView`, `MenuCatalogView`, `MenuCategoryIcon`, `CartFloatingBarView`, `CheckoutModalView`, `SuccessModalView`, `PendingPaymentModal`, `BankAccountDetails`, `WhatsappPaymentConfirmation`.
-- **Admin**: `AdminLoginView`, `AdminModalView` (5 tab: `AdminScheduleView`, `AdminOrdersView`, `AdminWaitingPaymentsView`, `AdminKasbonView`, `AdminPaymentHistoryView`), `AdminOrderEditor`, `AdminCustomerNameModal`, `AdminAddMenuView`, `AdminEditMenuView`, `AdminTableViewport`, `PaymentHistoryFilters`.
+- **Autentikasi & Pelanggan**: `CustomerAuthView`, `ServerHandTicketStage`, `CustomerProfileModalView`, `CustomerOrderHistoryView`, `RecommendationsSectionView`, `CateringView`, `HeaderView`, `TabletopBackdrop`, `WelcomeIntro`, `CulinaryHeroView`, `OrderModeView`, `MenuCatalogView`, `CartFloatingBarView`, `CheckoutModalView`, `SuccessModalView`, `PendingPaymentModal`, `WhatsappPaymentConfirmation`, `BankAccountDetails`.
+- **Admin (`/ogi`)**: `AdminLoginView`, `AdminModalView` (6 tab: `AdminScheduleView`, `AdminOrdersView`, `AdminWaitingPaymentsView`, `AdminKasbonView`, `AdminPaymentHistoryView`, **`AdminMlInsightsView`**), `AdminOrderEditor`, `AdminCustomerNameModal`, `AdminAddMenuView`, `AdminEditMenuView`.
 
 ---
 
 ## 3. Arsitektur Backend (`backend/`)
 
-Backend ditulis dalam **Rust** menggunakan **Axum 0.7** di atas runtime asinkron **Tokio** dengan HTTP client **Reqwest** (`native-tls`) untuk mengakses Supabase PostgREST & RPC.
+Backend ditulis dalam **Rust** menggunakan **Axum 0.7**, **Tokio**, dan **Reqwest** (`native-tls`).
 
 ### 3.1 Struktur Modul (`backend/src/`)
 | File | Peran |
 | --- | --- |
-| `main.rs` | Entry point: membaca `.env` via `dotenvy`, menginisialisasi `Db`, `AuthConfig`, `WhatsappConfig`, dan menjalankan TCP listener (default `0.0.0.0:5000`). |
-| `lib.rs` | Mendeklarasikan ekspor seluruh modul library agar dapat digunakan oleh `main.rs` dan integration test `tests/api_integration.rs`. |
-| `server.rs` | Definisi `AppState`, extractor `RequireAdmin`, seluruh route Axum, handler HTTP, CORS, dan body limit (`1 MiB`). |
-| `auth.rs` | Generasi dan verifikasi stateless token HMAC-SHA256 (`base64url(payload).base64url(sig)`, kedaluwarsa 24 jam), perbandingan *constant-time* menggunakan `subtle`. |
-| `db.rs` | Lapisan akses data dual-mode: `SupabaseClient` (PostgREST GET/POST/PATCH/DELETE + RPC) dan fallback lokal `data/store.json` yang diproteksi `tokio::sync::Mutex`. |
-| `order_editing.rs` | Validasi payload edit item & nama pelanggan, *server-side re-pricing*, serta pemetaan kode error PostgreSQL RPC menjadi pesan HTTP ramah pengguna. |
-| `order_grouping.rs` | Menggabungkan beberapa pesanan milik pemesan yang sama pada tanggal pengantaran yang sama untuk mode **Ringkas per Pemesan** dan CSV ringkasan. |
-| `kasbon.rs` | Perhitungan `employee_key` (SHA-256), validasi rentang bulan/tahun (`period_bounds`), serta agregasi matriks kasbon harian & total tagihan. |
-| `waiting_payments.rs` | Validasi referensi nomor pesanan, hashing `paymentToken` (SHA-256), serta logika perpindahan atomik lokal antara `waiting_payments`, `orders`, `history_payments`, dan `order_payment_status`. |
-| `payment_history.rs` | Parser caption `/bayar` 4 baris, validasi input manual, filter pencarian, dan kalkulasi tanggal WIB (`UTC+7`). |
-| `identity.rs` | Normalisasi nama perusahaan (`PT BMT`), *case-insensitive trim* (`identity_part`), dan generator pola regex literal aman (`exact_identity_pattern`) untuk filter PostgREST. |
-| `csv_util.rs` | Generator file CSV ber-BOM UTF-8 (`\u{FEFF}`) dengan pemisah `;` dan proteksi **CSV Injection** (menambahkan prefiks `'` untuk nilai berawalan `=`, `+`, `-`, `@`, `\t`, `\r`). |
-| `whatsapp_webhook.rs` | Verifikasi webhook Meta Cloud API (`GET` challenge & `POST` HMAC `X-Hub-Signature-256`) untuk pemrosesan caption `/bayar` opsional via Cloud API. |
-| `seed_data.rs` | 47 data master menu awal (`m-1` s/d `m-47`), daftar hari Senin–Minggu, dan fungsi pengurutan menu natural. |
-| `error.rs` | Tipe error terstruktur `ApiError` & `PgError` dengan respons JSON seragam `{ "error": "..." }`. |
+| `main.rs` & `lib.rs` | Bootstrap `.env`, inisialisasi `Db`, `AuthConfig`, `CustomerAuthConfig`, `WhatsappConfig`, dan ekspor library untuk integration tests. |
+| `server.rs` | Definisi `AppState`, extractor `RequireAdmin`, `RequireCustomer`, `OptionalCustomer`, seluruh route Axum, CORS, dan body limit (`1 MiB`). |
+| `customer_auth.rs` | Verifikasi Bearer JWT pelanggan ke Supabase `/auth/v1/user`, pengecekan wajib `email_verified`, proxy signup (`?redirect_to=`) & login password, serta pemetaan pesan error bahasa Indonesia. |
+| `customers.rs` | Validasi input profil & format `username`, default perusahaan `PT BMT`, dan inferensi otomatis `change_type` (`initial` / `correction` / `transfer`). |
+| `ml_store.rs` | Penyajian hasil rekomendasi aktif (`filter_and_hydrate_ml_recommendations`) dengan filter ketersediaan hari real-time & eksklusi `Alat Makan`, fallback *Popularity Baseline* live, validasi/deduplikasi event rekomendasi, serta agregasi analitik ML admin. |
+| `auth.rs` | Token Bearer admin HMAC-SHA256 stateless (24 jam) dengan perbandingan *constant-time* (`subtle`). |
+| `db.rs` | Abstraksi dual-mode: `SupabaseClient` (PostgREST + RPC) dan fallback lokal `data/store.json` (`tokio::sync::Mutex`), termasuk `get_customer_history_bundle`, `find_customer_by_username`, dan `upsert_initial_customer_on_signup`. |
+| `order_editing.rs`, `order_grouping.rs`, `kasbon.rs`, `waiting_payments.rs`, `payment_history.rs`, `identity.rs`, `csv_util.rs`, `whatsapp_webhook.rs`, `seed_data.rs`, `error.rs` | Logika domain operasional katering, edit ber-`revision`, kasbon bulanan, ekspor CSV aman, dan penanganan error terstruktur. |
 
 ---
 
-## 4. Cara Komunikasi FE, BE, Database, & WhatsApp Bot
+## 4. Alur Komunikasi Utama
 
-### 4.1 Alur Pemesanan Cash/Transfer & Pelunasan Otomatis WhatsApp
+### 4.1 Alur Autentikasi Pelanggan (Google PKCE & Username Login)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser (FE Static)
+    participant S as Supabase Auth
+    participant G as Google OAuth
+    participant API as Backend Rust
+    participant DB as PostgreSQL
+
+    alt Login dengan Google (PKCE S256)
+        B->>B: Buat code_verifier + SHA-256 code_challenge
+        B->>S: Redirect /auth/v1/authorize?provider=google&redirect_to=/auth/callback/
+        S->>G: OAuth consent screen
+        G-->>S: Callback /auth/v1/callback
+        S-->>B: Redirect /auth/callback/?code=...
+        B->>S: POST /auth/v1/token?grant_type=pkce (dedup Strict Mode)
+        S-->>B: { access_token, refresh_token }
+    else Login dengan Email / Username + Password
+        B->>API: POST /api/customer/auth/login { identifier, password }
+        opt identifier bukan email
+            API->>DB: find_customer_by_username(identifier) -> email
+        end
+        API->>S: POST /auth/v1/token?grant_type=password
+        S-->>API: { access_token, refresh_token }
+        API-->>B: 200 OK { session }
+    end
+
+    B->>API: GET /api/customer/me (Bearer access_token)
+    API->>S: GET /auth/v1/user (verifikasi JWT + email_confirmed_at)
+    API->>DB: get_or_create_customer(auth_user_id) + list divisions
+    API-->>B: { customer, profile_completed, divisions }
+```
+
+### 4.2 Alur Checkout Terverifikasi & Pembayaran Chat Pribadi WhatsApp
 
 ```mermaid
 sequenceDiagram
@@ -148,303 +186,160 @@ sequenceDiagram
     participant C as Browser Pelanggan (FE)
     participant API as Backend Rust (BE)
     participant DB as Supabase PostgreSQL
-    participant WA as Grup WA & whatsapp-bot
+    participant WA as Chat Pribadi WA & whatsapp-bot
 
-    C->>API: POST /api/orders (paymentMethod="Cash", paymentToken=64-hex)
-    API->>DB: Harga ulang item dari tabel menus
-    API->>DB: RPC create_waiting_order(order, token_hash)
-    DB-->>API: Row waiting_payments (status="waiting")
+    C->>API: POST /api/orders (Bearer JWT, paymentMethod="Cash", paymentToken=64-hex)
+    API->>API: Verifikasi JWT -> ambil identitas profil + tolak spoofing customer_id (403)
+    API->>DB: Harga ulang item dari tabel menus + RPC create_waiting_order(order, token_hash)
+    DB-->>API: Row waiting_payments (status="waiting", customer_id terisi)
     API-->>C: 201 Created { order, payment_status: "waiting" }
-    C->>C: Simpan { orderNumber, token } di localStorage (ogi_waiting_payment)
 
-    loop Polling serial tiap beberapa detik
-        C->>API: POST /api/orders/payment-status { orderNumber, token }
-        API->>DB: Cek order_payment_status via SHA-256(token)
-        API-->>C: 200 OK (Cache-Control: no-store) { status: "waiting" }
-    end
-
-    Note over WA: Pelanggan kirim foto transfer + caption 4 baris "/bayar"
-    WA->>WA: Parse & simpan ke antrean lokal terenkripsi (.state)
+    Note over WA: Pelanggan kirim foto transfer + caption 4 baris "/bayar" ke +62 851-8170-0991
+    WA->>WA: Parse 4 baris & simpan ke antrean lokal terenkripsi (.state/runtime.enc)
     WA->>DB: RPC record_payment_and_settle_waiting(record)
-    DB->>DB: Transaksi atomik: insert history_payments + pindah waiting -> orders + status="paid"
-    DB-->>WA: { settled: true, order_number }
+    DB->>DB: Transaksi atomik: insert history_payments; jika tepat 1 waiting cocok -> pindah ke orders (paid)
+    DB-->>WA: { settled_orders, ambiguous_match }
 
     C->>API: POST /api/orders/payment-status { orderNumber, token }
     API-->>C: 200 OK { status: "paid" }
-    C->>C: Hapus ogi_waiting_payment & tampilkan konfirmasi lunas
 ```
-
-### 4.2 Alur Edit Pesanan & Sinkronisasi Antar Tab Admin
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant A as Portal Admin (FE)
-    participant API as Backend Rust (BE)
-    participant DB as Supabase PostgreSQL
-
-    Note over A: 1. Edit 1 Pesanan (Tab Riwayat Pesanan & CSV)
-    A->>API: GET /api/admin/orders/:orderNumber/edit (Bearer)
-    API->>DB: Ambil snapshot order (termasuk revision) + katalog menus aktif
-    API-->>A: { order, menus } (Cache-Control: no-store)
-
-    alt Hanya ubah nama pelanggan
-        A->>API: PATCH /api/admin/orders/:orderNumber/customer { revision, userName }
-        API->>DB: Cek kasbon_payments is_paid (nama lama & baru)
-        API->>DB: PATCH orders WHERE order_number & revision (trigger naikkan revision+1)
-    else Ubah menu (atau menu + nama sekaligus)
-        A->>API: PUT /api/admin/orders/:orderNumber/items { revision, items, userName? }
-        API->>DB: RPC edit_order_items (lock kasbon + lock menus + catat order_item_changes)
-    end
-    API-->>A: 200 OK { success: true, order }
-    A->>A: Refresh Riwayat Pesanan (CSV otomatis ikut) & refresh Kasbon Bulanan
-
-    Note over A: 2. Edit Nama Karyawan per Periode (Tab Kasbon Bulanan)
-    A->>API: PATCH /api/admin/kasbon/customer { month, year, employeeKey, userName }
-    API->>DB: Cek kasbon_payments is_paid (lama & baru) -> PATCH semua orders periode tsb
-    API-->>A: 200 OK { success: true, updatedCount, userName, employeeKey }
-    A->>A: Refresh Kasbon Bulanan & Riwayat Pesanan
-```
-
-#### Keterhubungan Data Antar Tab Admin
-- **Riwayat Pesanan & Laporan CSV ↔ Kasbon Bulanan**: **Terhubung langsung** karena keduanya membaca sumber kebenaran (*source of truth*) yang sama, yaitu tabel `public.orders`.
-- **Riwayat Pembayaran**: **Terpisah** pada tabel `public.history_payments` (mencatat bukti transfer WhatsApp/manual per tanggal bayar). Mengedit nama di Riwayat Pembayaran tidak mengubah `orders` atau `kasbon_payments`.
 
 ### 4.3 Daftar Lengkap Endpoint REST API (`backend/src/server.rs`)
 
-#### Publik & Autentikasi
+#### Publik, Autentikasi Pelanggan, & Rekomendasi
 | Method | Endpoint | Auth | Fungsi |
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | Publik | Health check server (`{ status: "ok", timestamp }`). |
-| `GET` | `/api/days` | Publik | Daftar hari (Senin–Minggu) & hari aktif saat ini dalam WIB. |
-| `GET` | `/api/menu?day=<Hari>` | Publik | Katalog menu aktif & tersedia untuk hari terpilih. |
-| `POST` | `/api/orders` | Publik | Submit pesanan baru (re-price server-side; `Kasbon` → `orders`, `Cash` → `waiting_payments`). |
-| `POST` | `/api/orders/payment-status` | Capability Token | Cek status pembayaran pesanan Cash (`waiting` / `paid` / `deleted`) dengan `Cache-Control: no-store`. |
-| `POST` | `/api/auth/login` & `/api/admin/login` | Publik | Login admin, mengembalikan token Bearer HMAC-SHA256 (berlaku 24 jam). |
-| `GET` | `/api/webhooks/whatsapp` | Verify Token | Verifikasi challenge Meta WhatsApp Cloud API (opsional). |
-| `POST` | `/api/webhooks/whatsapp` | HMAC Signature | Menerima event gambar + caption `/bayar` dari Meta Cloud API (opsional). |
+| `GET` | `/api/days` | Publik | Daftar hari Senin–Minggu & hari aktif WIB. |
+| `GET` | `/api/menu?day=<Hari>` | Publik | Katalog menu aktif sesuai jadwal hari terpilih. |
+| `GET` | `/api/divisions` | Publik | Daftar divisi terkelola untuk form profil. |
+| `POST` | `/api/customer/auth/register` | Publik | Daftar akun (Nama Lengkap, Username unik, Email, Password) via Supabase Auth. |
+| `POST` | `/api/customer/auth/login` | Publik | Login dengan Email atau Nama Pengguna + Password. |
+| `GET` | `/api/customer/me` | Customer JWT | Ambil/buat profil pelanggan, status kelengkapan, dan daftar divisi. |
+| `PUT` | `/api/customer/profile` | Customer JWT | Simpan perubahan profil & username + catat audit log. |
+| `GET` | `/api/customer/orders` | Customer JWT | Bundel riwayat milik sendiri: `orders`, `waiting_payments`, dan `kasbon_payments`. |
+| `POST` | `/api/orders` | Customer JWT* | Submit pesanan (*wajib JWT saat `REQUIRE_CUSTOMER_AUTH_FOR_CHECKOUT=true`). |
+| `POST` | `/api/orders/payment-status` | Capability Token | Cek status pembayaran Cash (`waiting` / `paid` / `deleted`), `Cache-Control: no-store`. |
+| `GET` | `/api/recommendations?day=<Hari>&limit=6` | Opsional JWT | Rekomendasi menu aktif sesuai hari dengan fallback populer live. |
+| `POST` | `/api/recommendations/events` | Opsional JWT | Catat event rekomendasi (`impression`, `click`, `add_to_cart`) ter-deduplikasi `event_id`. |
+| `POST` | `/api/auth/login` & `/api/admin/login` | Publik | Login portal admin `/ogi` (token HMAC-SHA256 24 jam). |
+| `GET`/`POST` | `/api/webhooks/whatsapp` | Verify / HMAC | Webhook opsional Meta WhatsApp Cloud API. |
 
-#### Portal Admin (Wajib Header `Authorization: Bearer <token>`)
+#### Portal Admin (Wajib Header `Authorization: Bearer <admin_token>`)
 | Method | Endpoint | Fungsi |
 | --- | --- | --- |
 | `GET` | `/api/admin/session` | Validasi sesi token admin aktif. |
-| `GET` | `/api/admin/menus` | Ambil seluruh master menu aktif beserta peta jadwal Senin–Minggu. |
-| `POST` | `/api/admin/menus` | Tambah menu baru beserta jadwal ketersediaannya. |
-| `PUT` | `/api/admin/menus/:id` | Ubah nama, harga, kategori, dan/atau jadwal menu. |
-| `DELETE` | `/api/admin/menus/:id` | Hapus / nonaktifkan menu. |
-| `PUT` | `/api/admin/menus/schedules` & `/api/admin/schedules` | Simpan perubahan massal jadwal ketersediaan harian. |
-| `GET` | `/api/admin/orders` | Riwayat pesanan dengan filter (`search`, `company`, `division`, `location`, `day`, `date`, `startDate`, `endDate`, `month`, `year`) + `summary` + `groupedOrders`. |
-| `GET` | `/api/admin/orders/export-csv` | Ekspor CSV pesanan sesuai filter aktif (`groupBy=customer_day` untuk mode ringkasan). |
-| `GET` | `/api/admin/orders/:orderNumber/edit` | Ambil snapshot pesanan (`revision` terbaru) dan katalog menu aktif untuk editor. |
-| `PUT` | `/api/admin/orders/:orderNumber/items` | Ganti item menu (dan opsional `userName`) dengan *optimistic locking* & *server-side pricing*. |
-| `PATCH` | `/api/admin/orders/:orderNumber/customer` | Edit `user_name` pada satu pesanan dengan *optimistic locking* & proteksi Kasbon lunas. |
-| `GET` | `/api/admin/waiting-payments?page=1` | Daftar pesanan Cash yang menunggu konfirmasi (50 baris/halaman). |
-| `POST` | `/api/admin/waiting-payments/:orderNumber/pay` | Konfirmasi pembayaran Cash manual oleh admin (pindah ke `orders`). |
-| `DELETE` | `/api/admin/waiting-payments/:orderNumber` | Batalkan/hapus pesanan yang menunggu pembayaran (`status = "deleted"`). |
-| `GET` | `/api/admin/kasbon` | Matriks & rekap kasbon bulanan (`month`, `year`, `company`, `division`). |
-| `PUT` | `/api/admin/kasbon/payments` | Tandai atau batalkan status lunas kasbon karyawan untuk 1 periode bulan. |
-| `PATCH` | `/api/admin/kasbon/customer` | Ubah nama karyawan di seluruh pesanan pada periode bulan terpilih (proteksi Kasbon lunas). |
-| `GET` | `/api/admin/kasbon/export-csv` | Ekspor CSV matriks kasbon bulanan. |
-| `GET` | `/api/admin/history-payments` | Daftar catatan riwayat pembayaran (paginated + filter pencarian/perusahaan/divisi/tanggal). |
-| `POST` | `/api/admin/history-payments` | Catat pembayaran manual (sekaligus otomatis menyelesaikan `waiting_payments` jika identitas cocok). |
-| `PUT` | `/api/admin/history-payments/:id` | Ubah catatan riwayat pembayaran. |
-| `DELETE` | `/api/admin/history-payments/:id` | *Soft delete* catatan riwayat pembayaran (`deleted_at = NOW()`). |
+| `GET/POST/PUT/DELETE` | `/api/admin/menus`, `/api/admin/menus/:id`, `/api/admin/menus/schedules` | Kelola master menu & jadwal ketersediaan harian. |
+| `GET/PUT/PATCH` | `/api/admin/orders`, `/api/admin/orders/:orderNumber/edit`, `/items`, `/customer`, `/export-csv` | Riwayat pesanan, edit item/nama ber-`revision`, ringkasan, dan ekspor CSV aman. |
+| `GET/POST/DELETE` | `/api/admin/waiting-payments`, `/:orderNumber/pay`, `/:orderNumber` | Daftar menunggu bayar, konfirmasi manual, dan pembatalan. |
+| `GET/PUT/PATCH` | `/api/admin/kasbon`, `/payments`, `/customer`, `/export-csv` | Matriks kasbon bulanan, toggle pelunasan, edit nama periode, dan CSV. |
+| `GET/POST/PUT/DELETE` | `/api/admin/history-payments`, `/:id` | CRUD riwayat pembayaran (manual/WhatsApp) dengan *soft delete*. |
+| `GET/POST` | `/api/admin/divisions` | Kelola daftar divisi resmi pelanggan. |
+| `GET/POST` | `/api/admin/legacy-mappings` | Tinjau dan petakan transaksi historis lama tanpa `customer_id` secara tertelusuri. |
+| `GET` | `/api/admin/ml/segments` | Ringkasan segmen RFM K-Means, karakteristik cluster, dan daftar pelanggan terfilter. |
+| `GET` | `/api/admin/ml/recommendations` | Performa model vs baseline, funnel event interaksi, dan minat menu per segmen. |
 
 ---
 
-## 5. Struktur Data Lengkap
+## 5. Struktur Data Lengkap (`migrations/001`–`012`)
 
 ### 5.1 Diagram Relasi Tabel PostgreSQL (Supabase)
 
 ```mermaid
 erDiagram
-    menus ||--o{ menu_schedules : "memiliki jadwal harian"
-    orders ||--o{ order_item_changes : "audit perubahan item"
+    customers ||--o{ customer_profile_audit_logs : "jejak perubahan profil"
+    customers ||--o{ customer_legacy_mappings : "pemetaan historis"
+    customers |o--o{ orders : "customer_id nullable"
+    customers |o--o{ waiting_payments : "customer_id nullable"
+    customers |o--o{ history_payments : "customer_id nullable"
+    customers |o--o{ kasbon_payments : "customer_id nullable"
+    customers ||--o{ ml_customer_segments : "segmen RFM"
+    customers ||--o{ ml_customer_recommendations : "skor rekomendasi"
+    menus ||--o{ menu_schedules : "jadwal harian"
+    menus ||--o{ ml_customer_recommendations : "menu direkomendasikan"
+    ml_model_runs ||--o{ ml_customer_segments : "versi model RFM"
+    ml_model_runs ||--o{ ml_customer_recommendations : "versi model rec"
+    orders ||--o{ order_item_changes : "audit edit item"
     orders |o--o| order_payment_status : "referensi order_id"
     history_payments |o--o| order_payment_status : "referensi history_payment_id"
 
-    menus {
-        varchar id PK
-        varchar name
-        integer price
-        varchar category
+    customers {
+        uuid id PK
+        uuid auth_user_id UK
+        varchar email UK
+        varchar username UK
+        varchar full_name
+        varchar company
+        varchar division
+        varchar default_location
+        boolean profile_completed
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    divisions {
+        bigserial id PK
+        varchar name UK
         boolean is_active
-        timestamptz created_at
     }
 
-    menu_schedules {
-        bigserial id PK
-        varchar menu_id FK
-        varchar day_name
-        boolean is_available
-        timestamptz created_at
-    }
-
-    orders {
-        bigserial id PK
-        varchar order_number UK
-        varchar user_name
-        varchar company
-        varchar division
-        varchar location
-        jsonb items
-        integer total_price
-        varchar order_day
-        date order_date
-        varchar payment_method
-        text notes
-        bigint revision
-        timestamptz created_at
-        timestamptz updated_at
-        varchar updated_by
-    }
-
-    waiting_payments {
-        bigserial id PK
-        varchar order_number UK
-        varchar user_name
-        varchar company
-        varchar division
-        varchar location
-        jsonb items
-        integer total_price
-        varchar order_day
-        date order_date
-        varchar payment_method
-        text notes
-        timestamptz created_at
-    }
-
-    order_payment_status {
-        varchar order_number PK
-        varchar status_token_hash UK
+    ml_model_runs {
+        uuid id PK
+        varchar model_type
+        varchar model_version
         varchar status
-        bigint order_id FK
-        bigint history_payment_id FK
-        varchar processed_by
-        timestamptz created_at
-        timestamptz updated_at
+        boolean is_active
+        boolean is_synthetic
+        date cutoff_date
+        jsonb metrics
+        timestamptz trained_at
     }
 
-    kasbon_payments {
+    ml_customer_segments {
         bigserial id PK
-        varchar employee_key
-        date period_month
-        varchar user_name
-        varchar company
-        varchar division
-        bigint kasbon_amount
-        boolean is_paid
-        timestamptz paid_at
-        timestamptz updated_at
-        varchar updated_by
+        uuid run_id FK
+        uuid customer_id FK
+        integer cluster_id
+        varchar segment_label
+        integer recency_days
+        integer frequency_orders
+        bigint monetary_total
     }
 
-    history_payments {
+    ml_customer_recommendations {
         bigserial id PK
-        varchar user_name
-        varchar company
-        varchar division
-        date payment_date
-        varchar whatsapp_message_id UK
-        timestamptz created_at
-        timestamptz updated_at
-        varchar updated_by
-        timestamptz deleted_at
+        uuid run_id FK
+        uuid customer_id FK
+        varchar menu_id FK
+        integer rank
+        double score
+        varchar source
+        text reason_text
     }
 
-    order_item_changes {
+    ml_recommendation_events {
         bigserial id PK
-        bigint order_id FK
-        varchar order_number
-        jsonb before_items
-        jsonb after_items
-        integer before_total
-        integer after_total
-        varchar edited_by
-        timestamptz edited_at
+        varchar event_id UK
+        uuid customer_id
+        varchar menu_id
+        varchar event_type
+        varchar request_id
+        varchar model_version
+        varchar source
+        timestamptz occurred_at
     }
 ```
 
-### 5.2 Detail Tabel, Indeks, & Keamanan RLS
+### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`012`)
+1. **`009_customers_auth_profiles.sql`**: membuat `public.customers` (`id` UUID, `auth_user_id` unik ke `auth.users`, `company` default `'PT BMT'`, `division`, `profile_completed`), `public.divisions` (divisi terkelola), dan `public.customer_profile_audit_logs`.
+2. **`010_customer_identity_links.sql`**: menambahkan kolom `customer_id UUID` nullable pada `orders`, `waiting_payments`, `history_payments`, dan `kasbon_payments`; membuat `public.customer_legacy_mappings`; serta memperbarui trigger/RPC (`enforce_cash_waiting_transition`, `create_waiting_order`, `settle_waiting_order`, `record_payment_and_settle_waiting`) agar meneruskan `customer_id` secara atomik dan menandai pencocokan waiting payment yang ambigu (`needs_admin_review`).
+3. **`011_ml_pipeline_tables.sql`**: membuat tabel batch ML (`ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, `ml_recommendation_events`) dengan RLS terkunci khusus `service_role` dan indeks untuk pembacaan cepat backend Rust.
+4. **`012_customer_username.sql`**: menambahkan kolom `username VARCHAR(60)` pada `public.customers` beserta indeks unik *case-insensitive* `uq_customers_username_lower` (`LOWER(BTRIM(username))`) untuk dukungan login menggunakan nama pengguna.
 
-Seluruh tabel mengaktifkan **Row Level Security (RLS)** dengan seluruh hak `PUBLIC`, `anon`, dan `authenticated` dicabut (`REVOKE ALL`), dan akses penuh hanya diberikan kepada `service_role`.
-
-1. **`public.menus`**
-   - Master katalog menu (`id` seperti `m-1`, `name`, `price` integer Rupiah, `category` seperti `Karbohidrat` / `Sayur` / `Lauk` / `Alat Makan`, `is_active`).
-2. **`public.menu_schedules`**
-   - Pemetaan ketersediaan menu per hari (`Senin`–`Minggu`).
-   - Constraint: `UNIQUE (menu_id, day_name)`, `ON DELETE CASCADE` dari `menus(id)`.
-3. **`public.orders`**
-   - Sumber data utama untuk **Riwayat Pesanan**, **Laporan CSV**, dan perhitungan **Kasbon Bulanan**.
-   - Kolom audit & konkurensi (migrasi `007`): `revision BIGINT NOT NULL DEFAULT 1`, `updated_at TIMESTAMPTZ`, `updated_by VARCHAR(255)`.
-   - Trigger:
-     - `canonicalize_company` (`BEFORE INSERT OR UPDATE`) → menormalkan alias `PT BMT`.
-     - `enforce_cash_waiting_transition` (`BEFORE INSERT`) → mencegah insert pesanan Cash langsung tanpa melalui `waiting_payments`.
-     - `bump_order_revision` (`BEFORE UPDATE`) → otomatis menaikkan `revision = OLD.revision + 1` dan memperbarui `updated_at`.
-   - Indeks: `idx_orders_date`, `idx_orders_company`, `idx_orders_division`, `idx_orders_location`.
-4. **`public.waiting_payments`**
-   - Antrean pesanan `Cash` yang belum terkonfirmasi bayar (`CHECK (payment_method = 'Cash')`).
-   - Indeks unik `uq_waiting_identity` pada `(normalize_waiting_identity(user_name), normalize_waiting_identity(company), normalize_waiting_identity(division))` — satu identitas hanya boleh memiliki 1 pesanan Cash menunggu bayar pada satu waktu.
-5. **`public.order_payment_status`**
-   - Menyimpan hash SHA-256 token kapabilitas (`status_token_hash`, 64-hex unik) dan status akhir (`waiting` | `paid` | `deleted`) agar pelanggan tetap bisa menerima status setelah baris `waiting_payments` dihapus/dipindahkan.
-6. **`public.kasbon_payments`**
-   - Catatan status pelunasan kasbon per karyawan per bulan (`period_month` selalu tanggal 1, e.g. `2026-12-01`).
-   - Constraint: `UNIQUE (employee_key, period_month)` dan `CHECK ((is_paid AND paid_at IS NOT NULL) OR (NOT is_paid AND paid_at IS NULL))`.
-   - Trigger `lock_kasbon_payment_amount`: mengunci periode karyawan dengan `pg_advisory_xact_lock`, menghitung ulang `kasbon_amount` dari `orders`, dan menolak `is_paid = TRUE` bila total kasbon `<= 0`.
-7. **`public.history_payments`**
-   - Catatan pembayaran dari WhatsApp (`/bayar`) maupun input manual admin.
-   - `whatsapp_message_id` memiliki indeks unik untuk deduplikasi permanen; penghapusan memakai *soft delete* (`deleted_at`) agar replay pesan WhatsApp lama tidak pernah dicatat dua kali.
-8. **`public.order_item_changes`**
-   - Jejak audit permanen setiap perubahan item menu pada pesanan (`before_items`, `after_items`, `before_total`, `after_total`, `edited_by`, `edited_at`).
-
-### 5.3 Fungsi RPC PostgreSQL (`schema.sql` & `migrations/001`–`008`)
-| Fungsi RPC | Dipanggil Oleh | Peran |
-| --- | --- | --- |
-| `create_waiting_order(p_order, p_token_hash)` | Backend Rust | Membuat baris `waiting_payments` + `order_payment_status` secara atomik dengan dukungan *idempotent retry* bila token sama. |
-| `settle_waiting_order(p_order_number, p_action, p_actor)` | Backend Rust | Memproses aksi admin `pay` (pindah ke `orders`, status `paid`) atau `delete` (hapus dari `waiting_payments`, status `deleted`). |
-| `record_payment_and_settle_waiting(p_record)` | Backend Rust & `whatsapp-bot` | Menyimpan catatan ke `history_payments` (dedup via `whatsapp_message_id`) dan jika ada `waiting_payments` yang identitasnya cocok & dibuat sebelum waktu laporan, langsung memindahkannya ke `orders` dalam 1 transaksi. |
-| `edit_order_items(p_order_number, p_expected_revision, p_items, p_actor)` | Backend Rust | Mengunci periode kasbon & katalog menu, memvalidasi `revision` + harga pembanding (`expectedPrice`), mencatat `order_item_changes`, lalu memperbarui `items` & `total_price`. |
-
-### 5.4 Format Objek JSON & Kunci Identitas Penting
-
-#### 1. Struktur `items` (JSONB pada `orders` & `waiting_payments`)
-```json
-[
-  {
-    "id": "m-1",
-    "name": "Nasi 1 Porsi",
-    "price": 5000,
-    "qty": 2,
-    "subtotal": 10000
-  },
-  {
-    "id": "m-21",
-    "name": "Ayam balado",
-    "price": 8000,
-    "qty": 1,
-    "subtotal": 8000
-  }
-]
-```
-
-#### 2. Perhitungan `employee_key` (Konsisten di Rust, SQL, & JS)
-```text
-employee_key = SHA-256( JSON.stringify([ lower(trim(user_name)), lower(trim(normalize_company(company))), lower(trim(division)) ]) )
-```
-Menghasilkan string heksadesimal 64 karakter lowercase yang sama persis antara backend Rust (`src/kasbon.rs`), migrasi SQL (`008_company_bmt.sql`), dan frontend.
-
-#### 3. Struktur Penyimpanan Lokal (`backend/data/store.json`)
-Digunakan saat pengembangan lokal tanpa kredensial Supabase:
-```json
-{
-  "menus": [ /* MenuItem[] */ ],
-  "schedules": { "m-1": { "Senin": true, "Selasa": true, "...": true } },
-  "orders": [ /* Order[] */ ],
-  "waiting_payments": [ /* WaitingPayment[] */ ],
-  "order_payment_status": [ /* OrderPaymentStatus[] */ ],
-  "kasbon_payments": [ /* KasbonPayment[] */ ],
-  "history_payments": [ /* HistoryPayment[] */ ],
-  "order_item_changes": [ /* OrderItemChange[] */ ]
-}
-```
+### 5.3 Kunci Identitas & Konsistensi Lintas Komponen
+- **`customer_id` (UUID)**: kunci permanen untuk seluruh transaksi baru, isolasi riwayat pelanggan, segmentasi RFM, dan rekomendasi personal.
+- **`employee_key` (SHA-256 64-hex)**: dipertahankan konsisten di Rust (`src/kasbon.rs`), SQL, dan JS untuk kompatibilitas penuh kasbon bulanan & data historis tanpa `customer_id`:
+  ```text
+  employee_key = SHA-256( JSON.stringify([ lower(trim(user_name)), lower(trim(normalize_company(company))), lower(trim(division)) ]) )
+  ```
+- **Mode Penyimpanan Lokal (`backend/data/store.json`)**: otomatis dipakai untuk development/test offline bila `SUPABASE_URL` kosong; menyimpan seluruh koleksi operasional, `customers`, `divisions`, `ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, dan `ml_recommendation_events`.

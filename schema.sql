@@ -1,3 +1,4 @@
+-- V6: after this bootstrap also apply migrations 009 through 013 in numeric order.
 -- ========================================================
 -- DATABASE SCHEMA UNTUK SUPABASE POSTGRESQL (CATERING APP)
 -- Jalankan skrip ini di SQL Editor pada Dashboard Supabase

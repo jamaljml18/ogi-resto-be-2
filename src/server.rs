@@ -516,44 +516,10 @@ async fn submit_order_handler(
             )
         })?;
 
-    // Catat atribusi pembelian dari rekomendasi jika ada (best-effort, tidak menggagalkan checkout)
-    if let Some(attributions) = body
-        .get("recommendationAttribution")
-        .and_then(Value::as_array)
-    {
-        let ord_num = new_order
-            .get("order_number")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ord_date = new_order
-            .get("order_date")
-            .and_then(Value::as_str)
-            .or(order_date.as_deref())
-            .unwrap_or("");
-        for attr in attributions.iter().take(20) {
-            let menu_id = attr.get("menu_id").and_then(Value::as_str).unwrap_or("").trim();
-            let request_id = attr
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if menu_id.is_empty() || request_id.is_empty() || ord_num.is_empty() {
-                continue;
-            }
-            let ev = json!({
-                "event_id": format!("pur:{ord_num}:{menu_id}"),
-                "menu_id": menu_id,
-                "event_type": "purchase",
-                "request_id": request_id,
-                "model_version": attr.get("model_version").and_then(Value::as_str).unwrap_or("popular_baseline"),
-                "source": attr.get("source").and_then(Value::as_str).unwrap_or("popular_baseline"),
-                "order_number": ord_num,
-                "order_date": ord_date
-            });
-            let _ = state
-                .db
-                .record_recommendation_event(verified_customer_id.as_deref(), &ev)
-                .await;
+    // Analytics is best-effort; the database emits purchases only after settlement.
+    if let Some(attrs) = body.get("recommendationAttribution").and_then(Value::as_array) {
+        if let Err(error) = state.db.register_order_attribution(&new_order, attrs).await {
+            eprintln!("Atribusi pesanan belum tercatat: {}", error.message);
         }
     }
 
@@ -1504,10 +1470,10 @@ async fn customer_register_handler(
         .unwrap_or("");
 
     if !auth_user_id.is_empty() {
-        let _ = state
+        state
             .db
             .upsert_initial_customer_on_signup(auth_user_id, email, full_name, username.as_deref())
-            .await;
+            .await?;
     }
 
     let has_session = signup_res

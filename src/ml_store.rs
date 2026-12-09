@@ -38,10 +38,10 @@ pub fn validate_recommendation_event(payload: &Value) -> Result<Value, ApiError>
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    if !matches!(event_type, "impression" | "click" | "add_to_cart" | "purchase") {
+    if !matches!(event_type, "impression" | "click" | "add_to_cart") {
         return Err(problem(
             400,
-            "event_type harus impression, click, add_to_cart, atau purchase.",
+            "event_type harus impression, click, atau add_to_cart; purchase hanya dicatat server.",
         ));
     }
 
@@ -322,4 +322,20 @@ pub fn filter_and_hydrate_ml_recommendations(
     }
 
     out
+}
+
+
+/// Shared by local admin/webhook settlement and attribution registration; idempotent.
+pub fn emit_local_purchase_events(store: &mut Value, number: &str) {
+    let order = store.get("orders").and_then(Value::as_array).and_then(|rows| rows.iter().find(|o| o["order_number"].as_str() == Some(number))).cloned();
+    let Some(order) = order else { return; };
+    let attrs = store.get("ml_order_attributions").and_then(Value::as_array).cloned().unwrap_or_default();
+    if !store["ml_recommendation_events"].is_array() { store["ml_recommendation_events"] = json!([]); }
+    for mut ev in attrs {
+        if ev["order_number"].as_str() != Some(number) || ev.get("customer_id").unwrap_or(&Value::Null) != order.get("customer_id").unwrap_or(&Value::Null) { continue; }
+        let events = store["ml_recommendation_events"].as_array_mut().unwrap();
+        if events.iter().any(|e| e["event_id"] == ev["event_id"]) { continue; }
+        ev["created_at"] = json!(chrono::Utc::now().to_rfc3339());
+        events.push(ev);
+    }
 }

@@ -343,3 +343,10 @@ erDiagram
   employee_key = SHA-256( JSON.stringify([ lower(trim(user_name)), lower(trim(normalize_company(company))), lower(trim(division)) ]) )
   ```
 - **Mode Penyimpanan Lokal (`backend/data/store.json`)**: otomatis dipakai untuk development/test offline bila `SUPABASE_URL` kosong; menyimpan seluruh koleksi operasional, `customers`, `divisions`, `ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, dan `ml_recommendation_events`.
+
+
+## Perbaikan kepemilikan dan analytics (migrasi 013)
+
+Riwayat kasbon pelanggan hanya dibaca berdasarkan customer_id; nama profil bukan otorisasi. Backend memberi kasbon_is_paid per order menggunakan key identitas snapshot dan periode. Pemetaan legacy serta penyimpanan profil/audit memakai RPC atomik yang hanya dapat dijalankan service_role.
+
+Atribusi rekomendasi disimpan pada ml_order_attributions setelah diverifikasi terhadap impression dan item pesanan. Trigger AFTER INSERT orders menerbitkan purchase_verified untuk Kasbon sah maupun Cash yang diselesaikan lewat RPC admin/Baileys. Kegagalan analytics tidak membatalkan pembayaran; operator dapat menjalankan emit_order_purchase_events untuk atribusi tersimpan. Event purchase klien ditolak dan purchase legacy tidak masuk metrik terverifikasi. Lihat tests/postgres_regression.py untuk uji PostgreSQL terisolasi.

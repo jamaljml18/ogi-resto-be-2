@@ -1436,3 +1436,76 @@ async fn customer_username_uniqueness_and_unknown_identifier_login_fails_closed(
     .await;
     assert_eq!(s4, StatusCode::UNAUTHORIZED);
 }
+
+
+#[tokio::test]
+async fn customer_cannot_claim_other_kasbon_by_editing_profile() {
+    let app = create_test_app_with_customer_checkout(true);
+    let victim = make_customer_token(&app, "victim", "victim@example.invalid", true, 60_000);
+    let attacker = make_customer_token(&app, "attacker", "attacker@example.invalid", true, 60_000);
+    let profile = json!({"full_name":"Victim", "company":"PT BMT", "division":"IT"});
+    let (_,_,v) = send_json(&app.router,Method::PUT,"/api/customer/profile",Some(&victim),Some(profile.clone())).await;
+    let cid = v["customer"]["id"].clone();
+    send_json(&app.router,Method::PUT,"/api/customer/profile",Some(&attacker),Some(profile)).await;
+    let mut store: Value = serde_json::from_str(&std::fs::read_to_string(&app.store_path).unwrap()).unwrap();
+    store["kasbon_payments"] = json!([{"customer_id":cid,"employee_key":employee_key("Victim","PT BMT","IT"),"period_month":"2026-12-01","is_paid":true,"kasbon_amount":42000}]);
+    std::fs::write(&app.store_path,serde_json::to_vec(&store).unwrap()).unwrap();
+    let (status,_,a) = send_json(&app.router,Method::GET,"/api/customer/orders",Some(&attacker),None).await;
+    assert_eq!(status,StatusCode::OK); assert!(a["kasbon_payments"].as_array().unwrap().is_empty());
+    let (_,_,v) = send_json(&app.router,Method::GET,"/api/customer/orders",Some(&victim),None).await;
+    assert_eq!(v["kasbon_payments"].as_array().unwrap().len(),1);
+}
+
+#[tokio::test]
+async fn browser_purchase_events_are_rejected_even_without_auth() {
+    let app = create_test_app();
+    let (status,_,_) = send_json(&app.router,Method::POST,"/api/recommendations/events",None,
+        Some(json!({"event_id":"fake","event_type":"purchase","menu_id":"m-1","request_id":"fake"}))).await;
+    assert_eq!(status,StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn username_supabase_filter_is_exact_regex_not_ilike() {
+    use axum::{extract::Query, routing::get, Json, Router};
+    use std::collections::HashMap;
+    let mock = Router::new().route("/rest/v1/customers",get(|Query(q): Query<HashMap<String,String>>| async move {
+        assert_eq!(q.get("username").map(String::as_str),Some(r"imatch.^raka\.pratama_1$"));
+        Json(json!([{"id":"test-id","username":"raka.pratama_1","email":"test@example.invalid"}]))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=listener.local_addr().unwrap();
+    let server=tokio::spawn(async move { axum::serve(listener,mock).await.unwrap(); });
+    let db=Db::new(DbConfig { supabase_url:format!("http://{addr}"),supabase_key:"test-server-key".into(),vercel:false,store_path:temp_store_path() });
+    assert!(db.find_customer_by_username("RAKA.PRATAMA_1").await.unwrap().is_some());
+    assert!(db.is_username_taken("raka.pratama_1",None).await.unwrap());
+    server.abort();
+}
+
+#[test]
+fn kasbon_status_keeps_historical_groups_separate() {
+    let mut orders=vec![json!({"user_name":"A","company":"PT BMT","division":"IT","payment_method":"Kasbon","order_date":"2026-12-02"}),
+        json!({"user_name":"A","company":"PT BMT","division":"HR","payment_method":"Kasbon","order_date":"2026-12-02"})];
+    let payments=vec![json!({"employee_key":employee_key("A","PT BMT","IT"),"period_month":"2026-12-01","is_paid":true})];
+    ogi_resto_backend::customers::annotate_kasbon_status(&mut orders,&payments);
+    assert_eq!(orders[0]["kasbon_is_paid"],true); assert_eq!(orders[1]["kasbon_is_paid"],false);
+}
+
+#[tokio::test]
+async fn local_purchase_waits_for_settlement_and_is_idempotent() {
+    let app=create_test_app();
+    let (_,_,r)=send_json(&app.router,Method::POST,"/api/orders",None,Some(json!({
+        "userName":"Buyer","company":"PT BMT","division":"IT","location":"Lobby",
+        "paymentMethod":"Cash","items":[{"id":"m-1","qty":1}],"orderDate":"2026-12-10"
+    }))).await;
+    let order=r["order"].clone(); assert!(order["order_number"].is_string(),"{r}");
+    let db=Db::new(DbConfig{supabase_url:String::new(),supabase_key:String::new(),vercel:false,store_path:app.store_path.clone()});
+    db.record_recommendation_event(None,&json!({"event_id":"impression-test","menu_id":"m-1","event_type":"impression","request_id":"req-test","source":"popular_baseline","model_version":"test"})).await.unwrap();
+    db.register_order_attribution(&order,&[json!({"menu_id":"m-1","request_id":"req-test"}),json!({"menu_id":"m-2","request_id":"req-test"})]).await.unwrap();
+    let read=|| -> Value {serde_json::from_str(&std::fs::read_to_string(&app.store_path).unwrap()).unwrap()};
+    assert!(!read()["ml_recommendation_events"].as_array().unwrap().iter().any(|e| e["event_type"]=="purchase"));
+    let num=order["order_number"].as_str().unwrap();
+    db.settle_waiting_payment(num,"pay","admin").await.unwrap();
+    db.settle_waiting_payment(num,"pay","admin").await.unwrap();
+    let purchases=read()["ml_recommendation_events"].as_array().unwrap().iter().filter(|e| e["event_type"]=="purchase").cloned().collect::<Vec<_>>();
+    assert_eq!(purchases.len(),1);assert_eq!(purchases[0]["purchase_verified"],true);
+}

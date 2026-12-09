@@ -162,3 +162,18 @@ pub fn infer_profile_change_type(
         "correction".to_string()
     }
 }
+
+
+/// Payments reaching this function have already been restricted to the owning customer.
+pub fn annotate_kasbon_status(orders: &mut [Value], payments: &[Value]) {
+    for order in orders {
+        if order["payment_method"].as_str() != Some("Kasbon") { continue; }
+        let key = crate::kasbon::order_employee_key(order);
+        let period: String = order["order_date"].as_str().unwrap_or("").chars().take(7).collect();
+        let paid = payments.iter().find(|p| p["employee_key"].as_str() == Some(key.as_str())
+            && p["period_month"].as_str().map(|v| v.starts_with(&format!("{period}-"))).unwrap_or(false)
+            && p["is_paid"] == true);
+        order["kasbon_is_paid"] = serde_json::json!(paid.is_some());
+        order["kasbon_paid_at"] = paid.map(|p| p["paid_at"].clone()).unwrap_or(Value::Null);
+    }
+}

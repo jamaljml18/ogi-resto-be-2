@@ -179,6 +179,7 @@ pub fn settle_local(
         }
     }
 
+    if action == "pay" { crate::ml_store::emit_local_purchase_events(store, number); }
     Ok(json!({ "status": target, "order_number": number }))
 }
 

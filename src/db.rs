@@ -1599,9 +1599,15 @@ impl Db {
             ));
         }
 
+        let owners: std::collections::HashSet<&str> = employee_orders.iter()
+            .filter_map(|o| o.get("customer_id").and_then(Value::as_str)).collect();
+        let owner = if owners.len() == 1 && employee_orders.iter().all(|o| o.get("customer_id").and_then(Value::as_str).is_some()) {
+            owners.iter().next().copied()
+        } else { None };
         let employee = employee_orders[0];
         let now = Utc::now().to_rfc3339();
         let record = json!({
+            "customer_id": owner,
             "employee_key": key,
             "period_month": bounds.period,
             "user_name": employee.get("user_name").and_then(Value::as_str).unwrap_or(""),
@@ -2958,18 +2964,26 @@ impl Db {
                 "default_location": "",
                 "profile_completed": false
             });
-            if !auth.suggested_username.trim().is_empty() {
-                create_body["username"] = json!(auth.suggested_username.trim().to_lowercase());
+            if let Ok(username) = crate::customers::validate_username(&auth.suggested_username) {
+                if !self.is_username_taken(&username, None).await? { create_body["username"] = json!(username); }
             }
-            let created = sb
-                .post(
-                    "customers",
-                    &[],
-                    &create_body,
-                    Some("return=representation"),
-                )
-                .await
-                .map_err(|e| ApiError::internal(format!("Gagal membuat akun pelanggan: {}", e.message)))?;
+            let created = sb.post("customers", &[("on_conflict".into(), "auth_user_id".into())],
+                &create_body, Some("resolution=ignore-duplicates,return=representation")).await;
+            let created = match created {
+                Ok(value) if value.as_array().map(|a| a.is_empty()).unwrap_or(false) => {
+                    sb.get("customers", &params, None).await
+                },
+                Err(error) if error.code.as_deref() == Some("23505") => {
+                    // A username conflict must not prevent the owner from completing their profile.
+                    if let Some(body) = create_body.as_object_mut() { body.remove("username"); }
+                    match sb.post("customers", &[("on_conflict".into(), "auth_user_id".into())],
+                        &create_body, Some("resolution=ignore-duplicates,return=representation")).await {
+                        Ok(value) if value.as_array().map(|a| a.is_empty()).unwrap_or(false) => sb.get("customers", &params, None).await,
+                        other => other,
+                    }
+                },
+                other => other,
+            }.map_err(|e| ApiError::internal(format!("Gagal membuat akun pelanggan: {}", e.message)))?;
 
             return created
                 .as_array()
@@ -3071,46 +3085,14 @@ impl Db {
             if let Some(ref uname) = input.username {
                 patch_body["username"] = json!(uname);
             }
-            let updated = sb
-                .patch(
-                    "customers",
-                    &[("id".into(), format!("eq.{}", enc(&customer_id)))],
-                    &patch_body,
-                    Some("return=representation"),
-                )
-                .await
-                .map_err(|e| {
-                    if e.code.as_deref() == Some("23505") {
-                        problem(409, "Nama pengguna tersebut sudah dipakai akun lain.")
-                    } else {
-                        ApiError::internal(format!("Gagal menyimpan profil: {}", e.message))
-                    }
-                })?;
-
-            let _ = sb
-                .post(
-                    "customer_profile_history",
-                    &[],
-                    &json!({
-                        "customer_id": customer_id,
-                        "change_type": change_type,
-                        "before_full_name": old_name,
-                        "after_full_name": input.full_name,
-                        "before_company": old_company,
-                        "after_company": input.company,
-                        "before_division": old_division,
-                        "after_division": input.division,
-                        "changed_by": auth.email
-                    }),
-                    Some("return=minimal"),
-                )
-                .await;
-
-            return updated
-                .as_array()
-                .and_then(|a| a.first())
-                .cloned()
-                .ok_or_else(|| ApiError::internal("Profil yang diperbarui tidak dikembalikan."));
+            let updated = sb.rpc("update_customer_profile_with_history", &json!({
+                "p_customer_id": customer_id, "p_profile": patch_body,
+                "p_change_type": change_type, "p_actor": auth.email
+            })).await.map_err(|e| {
+                if e.code.as_deref() == Some("23505") { problem(409, "Nama pengguna tersebut sudah dipakai akun lain.") }
+                else { ApiError::internal(format!("Gagal menyimpan profil: {}", e.message)) }
+            })?;
+            return Ok(updated);
         }
 
         let _guard = self.local_lock.lock().await;
@@ -3196,28 +3178,9 @@ impl Db {
     pub async fn get_customer_history_bundle(
         &self,
         customer_id: &str,
-        customer: &Value,
+        _customer: &Value,
     ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), ApiError> {
-        let orders = self.get_customer_orders(customer_id).await?;
-
-        // Kumpulkan employee_key milik pelanggan ini sendiri (dari profil & snapshot pesanan miliknya)
-        let mut own_keys = std::collections::HashSet::new();
-        let prof_name = customer.get("full_name").and_then(Value::as_str).unwrap_or("");
-        let prof_comp = customer.get("company").and_then(Value::as_str).unwrap_or("PT BMT");
-        let prof_div = customer.get("division").and_then(Value::as_str).unwrap_or("");
-        if !prof_name.trim().is_empty() {
-            own_keys.insert(order_employee_key(&json!({
-                "user_name": prof_name,
-                "company": prof_comp,
-                "division": prof_div
-            })));
-        }
-        for order in &orders {
-            let key = order_employee_key(order);
-            if !key.trim().is_empty() {
-                own_keys.insert(key);
-            }
-        }
+        let mut orders = self.get_customer_orders(customer_id).await?;
 
         if let Some(sb) = &self.supabase {
             let wait_params = vec![
@@ -3228,10 +3191,8 @@ impl Db {
             ];
             let waiting_payments = sb
                 .get("waiting_payments", &wait_params, None)
-                .await
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+                .await.map_err(|e| ApiError::service_unavailable(format!("Riwayat pembayaran sementara tidak tersedia: {}", e.message)))?
+                .as_array().cloned().unwrap_or_default();
 
             let mut kasbon_map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
             let kp_by_cid = sb
@@ -3245,36 +3206,12 @@ impl Db {
                     ],
                     None,
                 )
-                .await
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+                .await.map_err(|e| ApiError::service_unavailable(format!("Riwayat pembayaran sementara tidak tersedia: {}", e.message)))?
+                .as_array().cloned().unwrap_or_default();
             for row in kp_by_cid {
                 let pm = row.get("period_month").and_then(Value::as_str).unwrap_or("");
                 let ek = row.get("employee_key").and_then(Value::as_str).unwrap_or("");
                 kasbon_map.insert(format!("{}:{}", pm, ek), row);
-            }
-            for key in &own_keys {
-                let kp_by_key = sb
-                    .get(
-                        "kasbon_payments",
-                        &[
-                            ("select".into(), "*".into()),
-                            ("employee_key".into(), format!("eq.{}", enc(key))),
-                            ("order".into(), "period_month.desc".into()),
-                            ("limit".into(), "60".into()),
-                        ],
-                        None,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_array().cloned())
-                    .unwrap_or_default();
-                for row in kp_by_key {
-                    let pm = row.get("period_month").and_then(Value::as_str).unwrap_or("");
-                    let ek = row.get("employee_key").and_then(Value::as_str).unwrap_or("");
-                    kasbon_map.entry(format!("{}:{}", pm, ek)).or_insert(row);
-                }
             }
             let mut kasbon_payments: Vec<Value> = kasbon_map.into_values().collect();
             kasbon_payments.sort_by(|a, b| {
@@ -3283,6 +3220,7 @@ impl Db {
                 pb.cmp(pa)
             });
 
+            crate::customers::annotate_kasbon_status(&mut orders, &kasbon_payments);
             return Ok((orders, waiting_payments, kasbon_payments));
         }
 
@@ -3310,10 +3248,6 @@ impl Db {
             .into_iter()
             .filter(|p| {
                 p.get("customer_id").and_then(Value::as_str) == Some(customer_id)
-                    || p.get("employee_key")
-                        .and_then(Value::as_str)
-                        .map(|ek| own_keys.contains(ek))
-                        .unwrap_or(false)
             })
             .collect();
         kasbon_payments.sort_by(|a, b| {
@@ -3322,6 +3256,7 @@ impl Db {
             pb.cmp(pa)
         });
 
+        crate::customers::annotate_kasbon_status(&mut orders, &kasbon_payments);
         Ok((orders, waiting_payments, kasbon_payments))
     }
 
@@ -3364,50 +3299,25 @@ impl Db {
         }
 
         if let Some(sb) = &self.supabase {
-            let params = vec![
-                ("customer_id".into(), "is.null".into()),
-                ("user_name".into(), format!("ilike.{}", enc(&exact_identity_pattern(name)))),
-                ("company".into(), format!("ilike.{}", enc(&exact_identity_pattern(&company)))),
-                ("division".into(), format!("ilike.{}", enc(&exact_identity_pattern(division)))),
-            ];
-            let updated_orders = sb
-                .patch(
-                    "orders",
-                    &params,
-                    &json!({ "customer_id": customer_id }),
-                    Some("return=representation"),
-                )
-                .await
-                .map_err(|e| ApiError::internal(format!("Gagal memetakan pesanan lama: {}", e.message)))?;
-            let count = updated_orders.as_array().map(|a| a.len()).unwrap_or(0) as i64;
-
-            let mapping = sb
-                .post(
-                    "customer_legacy_mappings",
-                    &[],
-                    &json!({
-                        "customer_id": customer_id,
-                        "legacy_user_name": name,
-                        "legacy_company": company,
-                        "legacy_division": division,
-                        "matched_orders_count": count,
-                        "notes": notes.trim(),
-                        "mapped_by": mapped_by
-                    }),
-                    Some("return=representation"),
-                )
-                .await
-                .map_err(|e| ApiError::internal(format!("Gagal menyimpan audit pemetaan: {}", e.message)))?;
-
-            return mapping
-                .as_array()
-                .and_then(|a| a.first())
-                .cloned()
-                .ok_or_else(|| ApiError::internal("Pemetaan gagal dikembalikan."));
+            return sb.rpc("map_legacy_customer", &json!({
+                "p_customer_id": customer_id, "p_name": name, "p_company": company,
+                "p_division": division, "p_notes": notes.trim(), "p_actor": mapped_by
+            })).await.map_err(|e| ApiError::internal(format!("Pemetaan gagal: {}", e.message)));
         }
 
         let _guard = self.local_lock.lock().await;
         let mut store = self.read_local_store()?;
+        if !store.get("customers").and_then(Value::as_array).map(|rows| rows.iter().any(|c| c["id"].as_str() == Some(customer_id))).unwrap_or(false) {
+            return Err(problem(404, "Pelanggan tujuan tidak ditemukan."));
+        }
+        let matches = |o: &Value| identity_part(o["user_name"].as_str().unwrap_or("")) == identity_part(name)
+            && identity_part(&normalize_company(o["company"].as_str().unwrap_or(""))) == identity_part(&company)
+            && identity_part(o["division"].as_str().unwrap_or("")) == identity_part(division);
+        for table in ["orders", "waiting_payments", "history_payments", "kasbon_payments"] {
+            if store.get(table).and_then(Value::as_array).map(|rows| rows.iter().any(|o| matches(o) && o.get("customer_id").and_then(Value::as_str).map(|id| id != customer_id).unwrap_or(false))).unwrap_or(false) {
+                return Err(problem(409, "Identitas lama sudah terhubung ke pelanggan lain. Tinjau secara manual."));
+            }
+        }
         let mut count = 0i64;
         if let Some(orders) = store.get_mut("orders").and_then(Value::as_array_mut) {
             for ord in orders.iter_mut() {
@@ -3429,6 +3339,11 @@ impl Db {
                     ord["customer_id"] = json!(customer_id);
                     count += 1;
                 }
+            }
+        }
+        for table in ["waiting_payments", "history_payments", "kasbon_payments"] {
+            if let Some(rows) = store.get_mut(table).and_then(Value::as_array_mut) {
+                for row in rows { if matches(row) { row["customer_id"] = json!(customer_id); } }
             }
         }
         if store
@@ -3547,6 +3462,40 @@ impl Db {
             "published_at": Value::Null,
             "recommendations": fallback
         }))
+    }
+
+    pub async fn register_order_attribution(&self, order: &Value, attrs: &[Value]) -> Result<(), ApiError> {
+        let number = order["order_number"].as_str().unwrap_or("");
+        if let Some(sb) = &self.supabase {
+            sb.rpc("register_order_attribution", &json!({"p_order_number": number, "p_attributions": attrs})).await
+                .map_err(|e| ApiError::internal(e.message))?;
+            return Ok(());
+        }
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        if !store["ml_order_attributions"].is_array() { store["ml_order_attributions"] = json!([]); }
+        for attr in attrs.iter().take(20) {
+            let mid = attr["menu_id"].as_str().unwrap_or("");
+            let rid = attr["request_id"].as_str().unwrap_or("");
+            let impression = store.get("ml_recommendation_events").and_then(Value::as_array).and_then(|events| events.iter().find(|ev|
+                ev["event_type"] == "impression" && ev["menu_id"].as_str() == Some(mid) && ev["request_id"].as_str() == Some(rid)
+                && ev.get("customer_id").unwrap_or(&Value::Null) == order.get("customer_id").unwrap_or(&Value::Null)
+            )).cloned();
+            let in_order = order["items"].as_array().map(|items| items.iter().any(|it| it["id"].as_str() == Some(mid))).unwrap_or(false);
+            if !in_order { continue; }
+            if let Some(mut ev) = impression {
+                ev["order_number"] = json!(number);
+                ev["event_id"] = json!(format!("pur:{number}:{mid}"));
+                ev["event_type"] = json!("purchase");
+                ev["order_date"] = order["order_date"].clone();
+                ev["purchase_verified"] = json!(true);
+                let pending = store["ml_order_attributions"].as_array_mut().unwrap();
+                if !pending.iter().any(|a| a["event_id"] == ev["event_id"]) { pending.push(ev); }
+            }
+        }
+        crate::ml_store::emit_local_purchase_events(&mut store, number);
+        self.write_local_store(&store)?;
+        Ok(())
     }
 
     pub async fn record_recommendation_event(
@@ -3773,7 +3722,7 @@ impl Db {
                 .get(
                     "ml_recommendation_events",
                     &[
-                        ("select".into(), "event_type,menu_id,source,model_version".into()),
+                        ("select".into(), "event_type,menu_id,source,model_version,purchase_verified".into()),
                         ("limit".into(), "5000".into()),
                     ],
                     None,
@@ -3786,6 +3735,7 @@ impl Db {
             let (mut impressions, mut clicks, mut add_to_cart, mut purchases) = (0i64, 0i64, 0i64, 0i64);
             let mut top_menus_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
             for ev in &events {
+                if ev["event_type"] == "purchase" && ev["purchase_verified"] != true { continue; }
                 let et = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
                 let mid = ev.get("menu_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let entry = top_menus_map.entry(mid).or_insert((0, 0, 0));
@@ -3881,6 +3831,7 @@ impl Db {
             .unwrap_or_default();
         let (mut impressions, mut clicks, mut add_to_cart, mut purchases) = (0i64, 0i64, 0i64, 0i64);
         for ev in &events {
+            if ev["event_type"] == "purchase" && ev["purchase_verified"] != true { continue; }
             match ev.get("event_type").and_then(Value::as_str).unwrap_or("") {
                 "impression" => impressions += 1,
                 "click" => clicks += 1,
@@ -3919,7 +3870,7 @@ impl Db {
         if let Some(sb) = &self.supabase {
             let params = vec![
                 ("select".into(), "id,username".into()),
-                ("username".into(), format!("ilike.{}", enc(&exact_identity_pattern(&norm)))),
+                ("username".into(), format!("imatch.{}", enc(&exact_identity_pattern(&norm)))),
                 ("limit".into(), "5".into()),
             ];
             let res = sb.get("customers", &params, None).await.map_err(|e| {
@@ -3969,7 +3920,7 @@ impl Db {
         if let Some(sb) = &self.supabase {
             let params = vec![
                 ("select".into(), "id,auth_user_id,email,username,full_name".into()),
-                ("username".into(), format!("ilike.{}", enc(&exact_identity_pattern(&norm)))),
+                ("username".into(), format!("imatch.{}", enc(&exact_identity_pattern(&norm)))),
                 ("limit".into(), "2".into()),
             ];
             let res = sb.get("customers", &params, None).await.map_err(|e| {
@@ -4032,14 +3983,14 @@ impl Db {
             if let Some(u) = username.filter(|s| !s.trim().is_empty()) {
                 body["username"] = json!(u.trim().to_lowercase());
             }
-            let _ = sb
+            sb
                 .post(
                     "customers",
                     &[("on_conflict".into(), "auth_user_id".into())],
                     &body,
-                    Some("resolution=merge-duplicates,return=minimal"),
+                    Some("resolution=ignore-duplicates,return=minimal"),
                 )
-                .await;
+                .await.map_err(|e| if e.code.as_deref() == Some("23505") { problem(409, "Nama pengguna sudah digunakan. Login dengan email lalu pilih nama pengguna lain.") } else { ApiError::internal(e.message) })?;
             return Ok(());
         }
 

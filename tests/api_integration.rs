@@ -7,6 +7,7 @@ use http_body_util::BodyExt;
 use ogi_resto_backend::{
     auth::AuthConfig,
     csv_util::{format_rupiah_id, sanitize_for_csv},
+    customer_auth::{CustomerAuthConfig, LocalCustomerTokenPayload},
     db::{Db, DbConfig},
     identity::{exact_identity_pattern, normalize_company},
     kasbon::{employee_key, period_bounds},
@@ -29,6 +30,7 @@ struct TestApp {
     router: axum::Router,
     store_path: PathBuf,
     auth: AuthConfig,
+    customer_auth: CustomerAuthConfig,
 }
 
 impl Drop for TestApp {
@@ -38,12 +40,20 @@ impl Drop for TestApp {
 }
 
 fn create_test_app() -> TestApp {
+    create_test_app_with_customer_checkout(false)
+}
+
+fn create_test_app_with_customer_checkout(require_customer_checkout: bool) -> TestApp {
     let store_path = temp_store_path();
     let auth = AuthConfig {
         admin_user: "ogi".into(),
         admin_pass: "secret123".into(),
         token_secret: "jwt-secret-key-for-tests".into(),
     };
+    let customer_auth = CustomerAuthConfig::for_tests(
+        "customer-test-secret-key",
+        require_customer_checkout,
+    );
     let db = Db::new(DbConfig {
         supabase_url: String::new(),
         supabase_key: String::new(),
@@ -58,12 +68,15 @@ fn create_test_app() -> TestApp {
     let state = Arc::new(AppState {
         db,
         auth: auth.clone(),
+        customer_auth: customer_auth.clone(),
+        http: reqwest::Client::new(),
         whatsapp,
     });
     TestApp {
         router: build_router(state),
         store_path,
         auth,
+        customer_auth,
     }
 }
 
@@ -673,6 +686,8 @@ async fn fail_closed_guards_and_manual_waiting_settlement() {
             admin_pass: String::new(),
             token_secret: String::new(),
         },
+        customer_auth: CustomerAuthConfig::for_tests("test", false),
+        http: reqwest::Client::new(),
         whatsapp: WhatsappConfig::default(),
     });
     let router = build_router(state);
@@ -701,6 +716,8 @@ async fn fail_closed_guards_and_manual_waiting_settlement() {
             store_path: temp_store_path(),
         }),
         auth: auth.clone(),
+        customer_auth: CustomerAuthConfig::for_tests("test", false),
+        http: reqwest::Client::new(),
         whatsapp: WhatsappConfig::default(),
     });
     let pub_router = build_router(pub_state);
@@ -725,6 +742,8 @@ async fn fail_closed_guards_and_manual_waiting_settlement() {
             store_path: temp_store_path(),
         }),
         auth: auth.clone(),
+        customer_auth: CustomerAuthConfig::for_tests("test", false),
+        http: reqwest::Client::new(),
         whatsapp: WhatsappConfig::default(),
     });
     let vercel_router = build_router(vercel_state);
@@ -1080,4 +1099,340 @@ async fn rename_kasbon_customer_updates_all_period_orders_and_blocks_paid() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+
+fn make_customer_token(
+    app: &TestApp,
+    sub: &str,
+    email: &str,
+    email_verified: bool,
+    exp_offset_ms: i64,
+) -> String {
+    app.customer_auth
+        .generate_local_test_token(&LocalCustomerTokenPayload {
+            scope: "customer".into(),
+            sub: sub.into(),
+            email: email.into(),
+            email_verified,
+            provider: "email".into(),
+            suggested_name: "Budi Google".into(),
+            exp: chrono::Utc::now().timestamp_millis() + exp_offset_ms,
+        })
+        .expect("generate local customer token")
+}
+
+#[tokio::test]
+async fn customer_auth_profile_and_authorization_boundaries() {
+    let app = create_test_app_with_customer_checkout(true);
+
+    // 1. Unverified email blocked with 403
+    let unverified = make_customer_token(&app, "auth-u1", "unverified@bmt.co.id", false, 60_000);
+    let (status, _, _) = send_json(&app.router, Method::GET, "/api/customer/me", Some(&unverified), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Expired token blocked with 401
+    let expired = make_customer_token(&app, "auth-u1", "budi@bmt.co.id", true, -5_000);
+    let (status, _, _) = send_json(&app.router, Method::GET, "/api/customer/me", Some(&expired), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Valid customer token cannot access admin endpoints
+    let tok = make_customer_token(&app, "auth-u1", "budi@bmt.co.id", true, 60_000);
+    let (admin_status, _, _) = send_json(&app.router, Method::GET, "/api/admin/orders", Some(&tok), None).await;
+    assert_eq!(admin_status, StatusCode::UNAUTHORIZED);
+
+    // 4. First /api/customer/me creates incomplete profile
+    let (me_status, _, me_body) = send_json(&app.router, Method::GET, "/api/customer/me", Some(&tok), None).await;
+    assert_eq!(me_status, StatusCode::OK);
+    assert_eq!(me_body["profile_completed"], false);
+    assert_eq!(me_body["customer"]["company"], "PT BMT");
+
+    // 5. Completing profile with blank company preserves default PT BMT
+    let (prof_status, _, prof_body) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok),
+        Some(json!({
+            "full_name": "Budi Santoso",
+            "company": "",
+            "division": "IT",
+            "default_location": "Office"
+        })),
+    )
+    .await;
+    assert_eq!(prof_status, StatusCode::OK);
+    assert_eq!(prof_body["profile_completed"], true);
+    assert_eq!(prof_body["customer"]["company"], "PT BMT");
+    assert_eq!(prof_body["customer"]["division"], "IT");
+}
+
+#[tokio::test]
+async fn customer_checkout_uses_verified_profile_and_rejects_spoofing() {
+    let app = create_test_app_with_customer_checkout(true);
+
+    // Unauthenticated checkout blocked when CUSTOMER_AUTH_REQUIRED=true
+    let (unauth_status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Anon",
+            "company": "PT BMT",
+            "division": "IT",
+            "location": "Office",
+            "paymentMethod": "Kasbon",
+            "items": [{ "id": "m-1", "qty": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+    // Incomplete profile blocked at checkout
+    let tok_a = make_customer_token(&app, "auth-a", "a@bmt.co.id", true, 60_000);
+    let (inc_status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        Some(&tok_a),
+        Some(json!({
+            "location": "Office",
+            "paymentMethod": "Kasbon",
+            "items": [{ "id": "m-1", "qty": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(inc_status, StatusCode::FORBIDDEN);
+
+    // Complete profile A and B
+    let (_, _, prof_a) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_a),
+        Some(json!({ "full_name": "Andi Pratama", "company": "PT BMT", "division": "IT" })),
+    )
+    .await;
+    let cid_a = prof_a["customer"]["id"].as_str().unwrap().to_string();
+
+    let tok_b = make_customer_token(&app, "auth-b", "b@bmt.co.id", true, 60_000);
+    let (_, _, prof_b) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_b),
+        Some(json!({ "full_name": "Siti Rahma", "company": "PT BMT", "division": "HR" })),
+    )
+    .await;
+    let cid_b = prof_b["customer"]["id"].as_str().unwrap().to_string();
+
+    // Spoofing customer_id in payload is rejected with 403
+    let (spoof_status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        Some(&tok_a),
+        Some(json!({
+            "customer_id": cid_b,
+            "location": "Office",
+            "paymentMethod": "Kasbon",
+            "items": [{ "id": "m-1", "qty": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(spoof_status, StatusCode::FORBIDDEN);
+
+    // Valid checkout ignores manipulated userName/division and uses verified profile A
+    let (ok_status, _, order_res) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        Some(&tok_a),
+        Some(json!({
+            "userName": "Nama Palsu",
+            "company": "PT Palsu",
+            "division": "PALSU",
+            "location": "Office",
+            "paymentMethod": "Kasbon",
+            "items": [{ "id": "m-1", "qty": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::CREATED);
+    assert_eq!(order_res["order"]["customer_id"], cid_a);
+    assert_eq!(order_res["order"]["user_name"], "Andi Pratama");
+    assert_eq!(order_res["order"]["division"], "IT");
+
+    // Updating profile A later does NOT rewrite historical order snapshot
+    let (upd_status, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_a),
+        Some(json!({ "full_name": "Andi Pratama", "company": "PT BMT", "division": "GA" })),
+    )
+    .await;
+    assert_eq!(upd_status, StatusCode::OK);
+
+    // Customer A sees their order with original snapshot; Customer B sees 0 orders
+    let (_, _, orders_a) = send_json(&app.router, Method::GET, "/api/customer/orders", Some(&tok_a), None).await;
+    assert_eq!(orders_a["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(orders_a["orders"][0]["division"], "IT");
+
+    let (_, _, orders_b) = send_json(&app.router, Method::GET, "/api/customer/orders", Some(&tok_b), None).await;
+    assert_eq!(orders_b["orders"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn legacy_mapping_and_recommendations_fallback_with_dedup_events() {
+    let app = create_test_app();
+    let admin_tok = app.auth.generate_token("ogi");
+
+    // Legacy order without customer_id
+    let (ord_status, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Dewi Lama",
+            "company": "PT BMT",
+            "division": "BPM",
+            "location": "Office",
+            "paymentMethod": "Kasbon",
+            "items": [{ "id": "m-1", "qty": 2 }, { "id": "m-45", "qty": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(ord_status, StatusCode::CREATED);
+
+    // Recommendations exclude non-food (m-45 Sendok) and return popular_baseline fallback
+    let (rec_status, _, rec_body) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/recommendations?day=Senin&limit=6",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rec_status, StatusCode::OK);
+    assert_eq!(rec_body["source"], "popular_baseline");
+    let recs = rec_body["recommendations"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    assert!(recs.iter().all(|r| r["menu_id"] != "m-45"));
+
+    // Event deduplication: same event_id sent twice records only once
+    let ev_payload = json!({
+        "event_id": "imp:req-1:m-1",
+        "menu_id": "m-1",
+        "event_type": "impression",
+        "request_id": "req-1",
+        "model_version": "popular_baseline_live",
+        "source": "popular_baseline"
+    });
+    let (e1, _, b1) = send_json(&app.router, Method::POST, "/api/recommendations/events", None, Some(ev_payload.clone())).await;
+    assert_eq!(e1, StatusCode::CREATED);
+    assert_eq!(b1["recorded"], true);
+    let (e2, _, b2) = send_json(&app.router, Method::POST, "/api/recommendations/events", None, Some(ev_payload)).await;
+    assert_eq!(e2, StatusCode::CREATED);
+    assert_eq!(b2["recorded"], false);
+
+    // Admin maps legacy order traceably to newly registered customer
+    let cust_tok = make_customer_token(&app, "auth-dewi", "dewi@bmt.co.id", true, 60_000);
+    let (_, _, prof) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&cust_tok),
+        Some(json!({ "full_name": "Dewi Lama", "company": "PT BMT", "division": "BPM" })),
+    )
+    .await;
+    let cid = prof["customer"]["id"].as_str().unwrap();
+    let (map_status, _, map_body) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/admin/legacy-mappings",
+        Some(&admin_tok),
+        Some(json!({
+            "customer_id": cid,
+            "legacy_user_name": "Dewi Lama",
+            "legacy_company": "PT BMT",
+            "legacy_division": "BPM",
+            "notes": "Terverifikasi oleh admin"
+        })),
+    )
+    .await;
+    assert_eq!(map_status, StatusCode::CREATED);
+    assert_eq!(map_body["mapping"]["matched_orders_count"], 1);
+}
+
+
+#[tokio::test]
+async fn customer_username_uniqueness_and_unknown_identifier_login_fails_closed() {
+    let app = create_test_app_with_customer_checkout(true);
+
+    let tok_1 = make_customer_token(&app, "auth-u-name-1", "u1@bmt.co.id", true, 60_000);
+    let (s1, _, b1) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_1),
+        Some(json!({
+            "full_name": "Raka Pratama",
+            "username": "raka.pratama",
+            "company": "PT BMT",
+            "division": "IT"
+        })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(b1["customer"]["username"], "raka.pratama");
+
+    // Duplicate username (case-insensitive) rejected with 409
+    let tok_2 = make_customer_token(&app, "auth-u-name-2", "u2@bmt.co.id", true, 60_000);
+    let (s2, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_2),
+        Some(json!({
+            "full_name": "Raka Lain",
+            "username": "RAKA.PRATAMA",
+            "company": "PT BMT",
+            "division": "HR"
+        })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CONFLICT);
+
+    // Invalid username containing '@' rejected with 400
+    let (s3, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/customer/profile",
+        Some(&tok_2),
+        Some(json!({
+            "full_name": "Raka Lain",
+            "username": "raka@bmt.co.id",
+            "company": "PT BMT",
+            "division": "HR"
+        })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST);
+
+    // Unknown username on /api/customer/auth/login returns generic 401 (no email enumeration)
+    let (s4, _, _) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/customer/auth/login",
+        None,
+        Some(json!({
+            "identifier": "tidak.terdaftar",
+            "password": "password123"
+        })),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::UNAUTHORIZED);
 }

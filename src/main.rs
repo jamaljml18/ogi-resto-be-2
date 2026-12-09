@@ -1,5 +1,6 @@
 use ogi_resto_backend::{
     auth::AuthConfig,
+    customer_auth::CustomerAuthConfig,
     db::Db,
     server::{build_router, AppState},
     whatsapp_webhook::WhatsappConfig,
@@ -19,6 +20,8 @@ async fn main() {
     let state = Arc::new(AppState {
         db: Db::from_env(),
         auth: AuthConfig::from_env(),
+        customer_auth: CustomerAuthConfig::from_env(),
+        http: reqwest::Client::new(),
         whatsapp: WhatsappConfig::from_env(),
     });
 

@@ -90,6 +90,7 @@ pub struct OrderFilters {
 
 #[derive(Debug, Clone)]
 pub struct CreateOrderInput {
+    pub customer_id: Option<String>,
     pub user_name: String,
     pub company: String,
     pub division: String,
@@ -2291,7 +2292,7 @@ impl Db {
         };
         let notes = payload.notes.trim().to_string();
 
-        let order = json!({
+        let mut order = json!({
             "order_number": order_number,
             "user_name": payload.user_name.trim(),
             "company": normalize_company(&payload.company),
@@ -2305,6 +2306,11 @@ impl Db {
             "notes": notes,
             "created_at": now.to_rfc3339()
         });
+        if let Some(ref cid) = payload.customer_id {
+            if !cid.trim().is_empty() {
+                order["customer_id"] = json!(cid.trim());
+            }
+        }
 
         if pm == "Cash" {
             self.require_kasbon_backend_key()?;
@@ -2827,5 +2833,1249 @@ impl Db {
             .collect();
 
         Ok(result)
+    }
+}
+
+
+impl Db {
+    // =========================================================
+    // DIVISIONS, CUSTOMERS & PROFILE MANAGEMENT
+    // =========================================================
+    pub async fn get_divisions(&self) -> Result<Vec<String>, ApiError> {
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "name,sort_order".into()),
+                ("is_active".into(), "eq.true".into()),
+                ("order".into(), "sort_order.asc,name.asc".into()),
+            ];
+            if let Ok(data) = sb.get("divisions", &params, None).await {
+                if let Some(arr) = data.as_array() {
+                    let list: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.get("name").and_then(Value::as_str).map(String::from))
+                        .collect();
+                    if !list.is_empty() {
+                        return Ok(list);
+                    }
+                }
+            }
+            return Ok(crate::customers::DEFAULT_DIVISIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect());
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        if let Some(arr) = store.get("divisions").and_then(Value::as_array) {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if !list.is_empty() {
+                return Ok(list);
+            }
+        }
+        Ok(crate::customers::DEFAULT_DIVISIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect())
+    }
+
+    pub async fn create_division(&self, raw_name: &str) -> Result<String, ApiError> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 255 {
+            return Err(problem(400, "Nama divisi wajib diisi (maksimal 255 karakter)."));
+        }
+        if let Some(sb) = &self.supabase {
+            let res = sb
+                .post(
+                    "divisions",
+                    &[],
+                    &json!({ "name": name, "is_active": true }),
+                    Some("return=representation"),
+                )
+                .await
+                .map_err(|e| {
+                    if e.code.as_deref() == Some("23505") {
+                        problem(409, "Divisi tersebut sudah ada di daftar.")
+                    } else {
+                        ApiError::internal(format!("Gagal menambah divisi: {}", e.message))
+                    }
+                })?;
+            let saved = res
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_string();
+            return Ok(saved);
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        if store.get("divisions").and_then(Value::as_array).is_none() {
+            store["divisions"] = json!(crate::customers::DEFAULT_DIVISIONS);
+        }
+        let arr = store["divisions"].as_array_mut().unwrap();
+        if arr
+            .iter()
+            .any(|v| v.as_str().map(|s| s.eq_ignore_ascii_case(name)).unwrap_or(false))
+        {
+            return Err(problem(409, "Divisi tersebut sudah ada di daftar."));
+        }
+        arr.push(json!(name));
+        self.write_local_store(&store)?;
+        Ok(name.to_string())
+    }
+
+    pub async fn get_or_create_customer(
+        &self,
+        auth: &crate::customer_auth::VerifiedCustomerAuth,
+    ) -> Result<Value, ApiError> {
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "*".into()),
+                ("auth_user_id".into(), format!("eq.{}", enc(&auth.auth_user_id))),
+                ("limit".into(), "1".into()),
+            ];
+            let existing = sb
+                .get("customers", &params, None)
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal membaca profil pelanggan: {}", e.message)))?;
+            if let Some(row) = existing.as_array().and_then(|a| a.first()) {
+                return Ok(row.clone());
+            }
+
+            let mut create_body = json!({
+                "auth_user_id": auth.auth_user_id,
+                "email": auth.email,
+                "auth_provider": auth.provider,
+                "full_name": auth.suggested_name,
+                "company": "PT BMT",
+                "division": "",
+                "default_location": "",
+                "profile_completed": false
+            });
+            if !auth.suggested_username.trim().is_empty() {
+                create_body["username"] = json!(auth.suggested_username.trim().to_lowercase());
+            }
+            let created = sb
+                .post(
+                    "customers",
+                    &[],
+                    &create_body,
+                    Some("return=representation"),
+                )
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal membuat akun pelanggan: {}", e.message)))?;
+
+            return created
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .ok_or_else(|| ApiError::internal("Profil pelanggan baru tidak dikembalikan database."));
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        if store.get("customers").and_then(Value::as_array).is_none() {
+            store["customers"] = json!([]);
+        }
+        if let Some(existing) = store["customers"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|c| {
+                    c.get("auth_user_id").and_then(Value::as_str) == Some(auth.auth_user_id.as_str())
+                })
+                .cloned()
+        }) {
+            return Ok(existing);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let row = json!({
+            "id": Uuid::new_v4().to_string(),
+            "auth_user_id": auth.auth_user_id,
+            "email": auth.email,
+            "username": if auth.suggested_username.trim().is_empty() { Value::Null } else { json!(auth.suggested_username.trim().to_lowercase()) },
+            "auth_provider": auth.provider,
+            "full_name": auth.suggested_name,
+            "company": "PT BMT",
+            "division": "",
+            "default_location": "",
+            "profile_completed": false,
+            "created_at": now,
+            "updated_at": now
+        });
+        store["customers"].as_array_mut().unwrap().push(row.clone());
+        self.write_local_store(&store)?;
+        Ok(row)
+    }
+
+    pub async fn update_customer_profile(
+        &self,
+        auth: &crate::customer_auth::VerifiedCustomerAuth,
+        input: &crate::customers::ValidatedProfileInput,
+    ) -> Result<Value, ApiError> {
+        let current = self.get_or_create_customer(auth).await?;
+        let customer_id = current
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::internal("customer_id tidak ditemukan."))?
+            .to_string();
+        let was_completed = current
+            .get("profile_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let old_name = current
+            .get("full_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let old_company = current
+            .get("company")
+            .and_then(Value::as_str)
+            .unwrap_or("PT BMT")
+            .to_string();
+        let old_division = current
+            .get("division")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let change_type = crate::customers::infer_profile_change_type(
+            was_completed,
+            &old_company,
+            &old_division,
+            input,
+        );
+
+        if let Some(ref uname) = input.username {
+            if self.is_username_taken(uname, Some(&customer_id)).await? {
+                return Err(problem(
+                    409,
+                    "Nama pengguna tersebut sudah dipakai akun lain. Pilih nama pengguna lain.",
+                ));
+            }
+        }
+
+        if let Some(sb) = &self.supabase {
+            let mut patch_body = json!({
+                "full_name": input.full_name,
+                "company": input.company,
+                "division": input.division,
+                "default_location": input.default_location,
+                "profile_completed": true
+            });
+            if let Some(ref uname) = input.username {
+                patch_body["username"] = json!(uname);
+            }
+            let updated = sb
+                .patch(
+                    "customers",
+                    &[("id".into(), format!("eq.{}", enc(&customer_id)))],
+                    &patch_body,
+                    Some("return=representation"),
+                )
+                .await
+                .map_err(|e| {
+                    if e.code.as_deref() == Some("23505") {
+                        problem(409, "Nama pengguna tersebut sudah dipakai akun lain.")
+                    } else {
+                        ApiError::internal(format!("Gagal menyimpan profil: {}", e.message))
+                    }
+                })?;
+
+            let _ = sb
+                .post(
+                    "customer_profile_history",
+                    &[],
+                    &json!({
+                        "customer_id": customer_id,
+                        "change_type": change_type,
+                        "before_full_name": old_name,
+                        "after_full_name": input.full_name,
+                        "before_company": old_company,
+                        "after_company": input.company,
+                        "before_division": old_division,
+                        "after_division": input.division,
+                        "changed_by": auth.email
+                    }),
+                    Some("return=minimal"),
+                )
+                .await;
+
+            return updated
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .ok_or_else(|| ApiError::internal("Profil yang diperbarui tidak dikembalikan."));
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        let now = Utc::now().to_rfc3339();
+        let mut updated_row = Value::Null;
+        if let Some(arr) = store.get_mut("customers").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if item.get("id").and_then(Value::as_str) == Some(customer_id.as_str()) {
+                    item["full_name"] = json!(input.full_name);
+                    if let Some(ref uname) = input.username {
+                        item["username"] = json!(uname);
+                    }
+                    item["company"] = json!(input.company);
+                    item["division"] = json!(input.division);
+                    item["default_location"] = json!(input.default_location);
+                    item["profile_completed"] = json!(true);
+                    item["updated_at"] = json!(now);
+                    updated_row = item.clone();
+                    break;
+                }
+            }
+        }
+        if store
+            .get("customer_profile_history")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            store["customer_profile_history"] = json!([]);
+        }
+        store["customer_profile_history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "customer_id": customer_id,
+                "change_type": change_type,
+                "before_full_name": old_name,
+                "after_full_name": input.full_name,
+                "before_company": old_company,
+                "after_company": input.company,
+                "before_division": old_division,
+                "after_division": input.division,
+                "changed_by": auth.email,
+                "changed_at": now
+            }));
+        self.write_local_store(&store)?;
+        Ok(updated_row)
+    }
+
+    pub async fn get_customer_orders(&self, customer_id: &str) -> Result<Vec<Value>, ApiError> {
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "*".into()),
+                ("customer_id".into(), format!("eq.{}", enc(customer_id))),
+                ("order".into(), "order_date.desc,created_at.desc".into()),
+                ("limit".into(), "500".into()),
+            ];
+            let data = sb
+                .get("orders", &params, None)
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal mengambil pesanan pelanggan: {}", e.message)))?;
+            return Ok(data.as_array().cloned().unwrap_or_default());
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        let mut rows: Vec<Value> = store
+            .get("orders")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.get("customer_id").and_then(Value::as_str) == Some(customer_id))
+            .collect();
+        rows.sort_by(|a, b| {
+            let ac = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+            let bc = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+            bc.cmp(ac)
+        });
+        Ok(rows)
+    }
+
+    pub async fn get_customer_history_bundle(
+        &self,
+        customer_id: &str,
+        customer: &Value,
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), ApiError> {
+        let orders = self.get_customer_orders(customer_id).await?;
+
+        // Kumpulkan employee_key milik pelanggan ini sendiri (dari profil & snapshot pesanan miliknya)
+        let mut own_keys = std::collections::HashSet::new();
+        let prof_name = customer.get("full_name").and_then(Value::as_str).unwrap_or("");
+        let prof_comp = customer.get("company").and_then(Value::as_str).unwrap_or("PT BMT");
+        let prof_div = customer.get("division").and_then(Value::as_str).unwrap_or("");
+        if !prof_name.trim().is_empty() {
+            own_keys.insert(order_employee_key(&json!({
+                "user_name": prof_name,
+                "company": prof_comp,
+                "division": prof_div
+            })));
+        }
+        for order in &orders {
+            let key = order_employee_key(order);
+            if !key.trim().is_empty() {
+                own_keys.insert(key);
+            }
+        }
+
+        if let Some(sb) = &self.supabase {
+            let wait_params = vec![
+                ("select".into(), "id,order_number,customer_id,user_name,company,division,location,items,total_price,order_day,order_date,payment_method,notes,created_at".into()),
+                ("customer_id".into(), format!("eq.{}", enc(customer_id))),
+                ("order".into(), "created_at.desc".into()),
+                ("limit".into(), "50".into()),
+            ];
+            let waiting_payments = sb
+                .get("waiting_payments", &wait_params, None)
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+            let mut kasbon_map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+            let kp_by_cid = sb
+                .get(
+                    "kasbon_payments",
+                    &[
+                        ("select".into(), "*".into()),
+                        ("customer_id".into(), format!("eq.{}", enc(customer_id))),
+                        ("order".into(), "period_month.desc".into()),
+                        ("limit".into(), "60".into()),
+                    ],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            for row in kp_by_cid {
+                let pm = row.get("period_month").and_then(Value::as_str).unwrap_or("");
+                let ek = row.get("employee_key").and_then(Value::as_str).unwrap_or("");
+                kasbon_map.insert(format!("{}:{}", pm, ek), row);
+            }
+            for key in &own_keys {
+                let kp_by_key = sb
+                    .get(
+                        "kasbon_payments",
+                        &[
+                            ("select".into(), "*".into()),
+                            ("employee_key".into(), format!("eq.{}", enc(key))),
+                            ("order".into(), "period_month.desc".into()),
+                            ("limit".into(), "60".into()),
+                        ],
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                for row in kp_by_key {
+                    let pm = row.get("period_month").and_then(Value::as_str).unwrap_or("");
+                    let ek = row.get("employee_key").and_then(Value::as_str).unwrap_or("");
+                    kasbon_map.entry(format!("{}:{}", pm, ek)).or_insert(row);
+                }
+            }
+            let mut kasbon_payments: Vec<Value> = kasbon_map.into_values().collect();
+            kasbon_payments.sort_by(|a, b| {
+                let pa = a.get("period_month").and_then(Value::as_str).unwrap_or("");
+                let pb = b.get("period_month").and_then(Value::as_str).unwrap_or("");
+                pb.cmp(pa)
+            });
+
+            return Ok((orders, waiting_payments, kasbon_payments));
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        let mut waiting_payments: Vec<Value> = store
+            .get("waiting_payments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.get("customer_id").and_then(Value::as_str) == Some(customer_id))
+            .collect();
+        waiting_payments.sort_by(|a, b| {
+            let ac = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+            let bc = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+            bc.cmp(ac)
+        });
+
+        let mut kasbon_payments: Vec<Value> = store
+            .get("kasbon_payments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                p.get("customer_id").and_then(Value::as_str) == Some(customer_id)
+                    || p.get("employee_key")
+                        .and_then(Value::as_str)
+                        .map(|ek| own_keys.contains(ek))
+                        .unwrap_or(false)
+            })
+            .collect();
+        kasbon_payments.sort_by(|a, b| {
+            let pa = a.get("period_month").and_then(Value::as_str).unwrap_or("");
+            let pb = b.get("period_month").and_then(Value::as_str).unwrap_or("");
+            pb.cmp(pa)
+        });
+
+        Ok((orders, waiting_payments, kasbon_payments))
+    }
+
+    pub async fn list_legacy_mappings(&self) -> Result<Vec<Value>, ApiError> {
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "*".into()),
+                ("order".into(), "mapped_at.desc".into()),
+                ("limit".into(), "200".into()),
+            ];
+            let data = sb.get("customer_legacy_mappings", &params, None).await;
+            return Ok(data.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default());
+        }
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        Ok(store
+            .get("customer_legacy_mappings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn create_legacy_mapping(
+        &self,
+        customer_id: &str,
+        legacy_user_name: &str,
+        legacy_company: &str,
+        legacy_division: &str,
+        notes: &str,
+        mapped_by: &str,
+    ) -> Result<Value, ApiError> {
+        let name = legacy_user_name.trim();
+        let company = normalize_company(legacy_company);
+        let division = legacy_division.trim();
+        if customer_id.trim().is_empty() || name.is_empty() || company.is_empty() || division.is_empty() {
+            return Err(problem(
+                400,
+                "customer_id, legacy_user_name, legacy_company, dan legacy_division wajib diisi.",
+            ));
+        }
+
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("customer_id".into(), "is.null".into()),
+                ("user_name".into(), format!("ilike.{}", enc(&exact_identity_pattern(name)))),
+                ("company".into(), format!("ilike.{}", enc(&exact_identity_pattern(&company)))),
+                ("division".into(), format!("ilike.{}", enc(&exact_identity_pattern(division)))),
+            ];
+            let updated_orders = sb
+                .patch(
+                    "orders",
+                    &params,
+                    &json!({ "customer_id": customer_id }),
+                    Some("return=representation"),
+                )
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal memetakan pesanan lama: {}", e.message)))?;
+            let count = updated_orders.as_array().map(|a| a.len()).unwrap_or(0) as i64;
+
+            let mapping = sb
+                .post(
+                    "customer_legacy_mappings",
+                    &[],
+                    &json!({
+                        "customer_id": customer_id,
+                        "legacy_user_name": name,
+                        "legacy_company": company,
+                        "legacy_division": division,
+                        "matched_orders_count": count,
+                        "notes": notes.trim(),
+                        "mapped_by": mapped_by
+                    }),
+                    Some("return=representation"),
+                )
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal menyimpan audit pemetaan: {}", e.message)))?;
+
+            return mapping
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .ok_or_else(|| ApiError::internal("Pemetaan gagal dikembalikan."));
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        let mut count = 0i64;
+        if let Some(orders) = store.get_mut("orders").and_then(Value::as_array_mut) {
+            for ord in orders.iter_mut() {
+                let has_cid = ord
+                    .get("customer_id")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if has_cid {
+                    continue;
+                }
+                let on = ord.get("user_name").and_then(Value::as_str).unwrap_or("");
+                let oc = normalize_company(ord.get("company").and_then(Value::as_str).unwrap_or(""));
+                let od = ord.get("division").and_then(Value::as_str).unwrap_or("");
+                if identity_part(on) == identity_part(name)
+                    && identity_part(&oc) == identity_part(&company)
+                    && identity_part(od) == identity_part(division)
+                {
+                    ord["customer_id"] = json!(customer_id);
+                    count += 1;
+                }
+            }
+        }
+        if store
+            .get("customer_legacy_mappings")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            store["customer_legacy_mappings"] = json!([]);
+        }
+        let row = json!({
+            "id": store["customer_legacy_mappings"].as_array().map(|a| a.len() + 1).unwrap_or(1),
+            "customer_id": customer_id,
+            "legacy_user_name": name,
+            "legacy_company": company,
+            "legacy_division": division,
+            "matched_orders_count": count,
+            "notes": notes.trim(),
+            "mapped_by": mapped_by,
+            "mapped_at": Utc::now().to_rfc3339()
+        });
+        store["customer_legacy_mappings"]
+            .as_array_mut()
+            .unwrap()
+            .push(row.clone());
+        self.write_local_store(&store)?;
+        Ok(row)
+    }
+
+    // =========================================================
+    // ML RECOMMENDATIONS, EVENTS & ADMIN DASHBOARDS
+    // =========================================================
+    pub async fn get_recommendations_for_customer(
+        &self,
+        customer_id: Option<&str>,
+        day: &str,
+        limit: usize,
+    ) -> Result<Value, ApiError> {
+        let available_menus: Vec<Value> = self
+            .get_menus_by_day(day)
+            .await?
+            .into_iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        let orders = self
+            .get_orders(&OrderFilters::default())
+            .await
+            .unwrap_or_default();
+        let request_id = format!("rec-{}", Uuid::new_v4());
+
+        if let Some(sb) = &self.supabase {
+            let run_params = vec![
+                ("select".into(), "*".into()),
+                ("is_active".into(), "eq.true".into()),
+                ("model_type".into(), "in.(item_cf,implicit_als)".into()),
+                ("order".into(), "published_at.desc".into()),
+                ("limit".into(), "1".into()),
+            ];
+            if let Ok(run_res) = sb.get("ml_model_runs", &run_params, None).await {
+                if let Some(run) = run_res.as_array().and_then(|a| a.first()) {
+                    let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("");
+                    let model_version = run
+                        .get("model_version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("item_cf");
+                    let model_type = run
+                        .get("model_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("item_cf");
+                    if !run_id.is_empty() {
+                        let mut ml_rows: Vec<Value> = Vec::new();
+                        if let Some(cid) = customer_id {
+                            let rec_params = vec![
+                                ("select".into(), "*".into()),
+                                ("run_id".into(), format!("eq.{}", enc(run_id))),
+                                ("customer_id".into(), format!("eq.{}", enc(cid))),
+                                ("order".into(), "rank.asc".into()),
+                                ("limit".into(), "30".into()),
+                            ];
+                            if let Ok(rows) = sb.get("ml_menu_recommendations", &rec_params, None).await {
+                                ml_rows = rows.as_array().cloned().unwrap_or_default();
+                            }
+                        }
+                        if !ml_rows.is_empty() {
+                            let items = crate::ml_store::filter_and_hydrate_ml_recommendations(
+                                &ml_rows,
+                                &available_menus,
+                                &orders,
+                                limit,
+                            );
+                            return Ok(json!({
+                                "request_id": request_id,
+                                "day": day,
+                                "model_version": model_version,
+                                "source": model_type,
+                                "is_personalized": items.iter().any(|i| i.get("source").and_then(Value::as_str) == Some(model_type)),
+                                "published_at": run.get("published_at").cloned().unwrap_or(Value::Null),
+                                "recommendations": items
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let fallback = crate::ml_store::build_popular_fallback_recommendations(
+            &available_menus,
+            &orders,
+            limit,
+        );
+        Ok(json!({
+            "request_id": request_id,
+            "day": day,
+            "model_version": "popular_baseline_live",
+            "source": "popular_baseline",
+            "is_personalized": false,
+            "published_at": Value::Null,
+            "recommendations": fallback
+        }))
+    }
+
+    pub async fn record_recommendation_event(
+        &self,
+        customer_id: Option<&str>,
+        event: &Value,
+    ) -> Result<bool, ApiError> {
+        let mut record = event.clone();
+        if let Some(cid) = customer_id {
+            record["customer_id"] = json!(cid);
+        }
+        let event_id = record
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        if let Some(sb) = &self.supabase {
+            let res = sb
+                .post(
+                    "ml_recommendation_events",
+                    &[("on_conflict".into(), "event_id".into())],
+                    &record,
+                    Some("resolution=ignore-duplicates,return=representation"),
+                )
+                .await
+                .map_err(|e| ApiError::internal(format!("Gagal mencatat event rekomendasi: {}", e.message)))?;
+            let inserted = res.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            return Ok(inserted);
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        if store
+            .get("ml_recommendation_events")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            store["ml_recommendation_events"] = json!([]);
+        }
+        let arr = store["ml_recommendation_events"].as_array_mut().unwrap();
+        if arr
+            .iter()
+            .any(|e| e.get("event_id").and_then(Value::as_str) == Some(event_id.as_str()))
+        {
+            return Ok(false);
+        }
+        record["created_at"] = json!(Utc::now().to_rfc3339());
+        arr.push(record);
+        self.write_local_store(&store)?;
+        Ok(true)
+    }
+
+    pub async fn get_admin_ml_segments(
+        &self,
+        segment_filter: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        if let Some(sb) = &self.supabase {
+            let run_params = vec![
+                ("select".into(), "*".into()),
+                ("model_type".into(), "eq.rfm_kmeans".into()),
+                ("is_active".into(), "eq.true".into()),
+                ("limit".into(), "1".into()),
+            ];
+            let run = sb
+                .get("ml_model_runs", &run_params, None)
+                .await
+                .ok()
+                .and_then(|v| v.as_array().and_then(|a| a.first()).cloned());
+
+            let Some(run) = run else {
+                return Ok(json!({
+                    "has_model": false,
+                    "status": "not_trained",
+                    "message": "Model segmentasi RFM K-Means belum dijalankan. Jalankan pipeline Python di 6/ml untuk menerbitkan hasil segmentasi.",
+                    "summaries": [],
+                    "customers": []
+                }));
+            };
+
+            let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("");
+            let summaries = sb
+                .get(
+                    "ml_segment_summaries",
+                    &[
+                        ("select".into(), "*".into()),
+                        ("run_id".into(), format!("eq.{}", enc(run_id))),
+                        ("order".into(), "customer_count.desc".into()),
+                    ],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+            let seg_rows = sb
+                .get(
+                    "ml_customer_segments",
+                    &[
+                        ("select".into(), "*".into()),
+                        ("run_id".into(), format!("eq.{}", enc(run_id))),
+                        ("order".into(), "monetary_total.desc".into()),
+                        ("limit".into(), "500".into()),
+                    ],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+            let cust_rows = sb
+                .get(
+                    "customers",
+                    &[("select".into(), "id,full_name,company,division,email".into())],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let cust_map: HashMap<String, Value> = cust_rows
+                .into_iter()
+                .filter_map(|c| {
+                    let id = c.get("id").and_then(Value::as_str)?.to_string();
+                    Some((id, c))
+                })
+                .collect();
+
+            let q = search.unwrap_or("").trim().to_lowercase();
+            let sf = segment_filter.unwrap_or("").trim();
+
+            let customers: Vec<Value> = seg_rows
+                .into_iter()
+                .map(|mut row| {
+                    if let Some(cid) = row.get("customer_id").and_then(Value::as_str) {
+                        if let Some(c) = cust_map.get(cid) {
+                            row["full_name"] = c.get("full_name").cloned().unwrap_or(json!(""));
+                            row["company"] = c.get("company").cloned().unwrap_or(json!(""));
+                            row["division"] = c.get("division").cloned().unwrap_or(json!(""));
+                        }
+                    }
+                    row
+                })
+                .filter(|row| {
+                    if !sf.is_empty() && sf != "Semua" {
+                        let lbl = row
+                            .get("segment_label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if lbl != sf {
+                            return false;
+                        }
+                    }
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            row.get("full_name").and_then(Value::as_str).unwrap_or(""),
+                            row.get("company").and_then(Value::as_str).unwrap_or(""),
+                            row.get("division").and_then(Value::as_str).unwrap_or(""),
+                            row.get("segment_label").and_then(Value::as_str).unwrap_or("")
+                        )
+                        .to_lowercase();
+                        return hay.contains(&q);
+                    }
+                    true
+                })
+                .collect();
+
+            return Ok(json!({
+                "has_model": true,
+                "status": "published",
+                "run": run,
+                "summaries": summaries,
+                "customers": customers
+            }));
+        }
+
+        Ok(json!({
+            "has_model": false,
+            "status": "not_trained",
+            "message": "Mode lokal belum memiliki snapshot segmentasi. Jalankan pipeline Python di 6/ml.",
+            "summaries": [],
+            "customers": []
+        }))
+    }
+
+    pub async fn get_admin_ml_recommendations(&self) -> Result<Value, ApiError> {
+        let menus = self
+            .get_all_menus_with_schedules()
+            .await
+            .map(|(m, _)| m)
+            .unwrap_or_default();
+        let menu_names: HashMap<String, String> = menus
+            .into_iter()
+            .map(|m| (m.id, m.name))
+            .collect();
+
+        if let Some(sb) = &self.supabase {
+            let runs = sb
+                .get(
+                    "ml_model_runs",
+                    &[
+                        ("select".into(), "*".into()),
+                        ("model_type".into(), "in.(item_cf,implicit_als)".into()),
+                        ("order".into(), "created_at.desc".into()),
+                        ("limit".into(), "5".into()),
+                    ],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+            let active_run = runs
+                .iter()
+                .find(|r| r.get("is_active").and_then(Value::as_bool) == Some(true))
+                .cloned();
+
+            let events = sb
+                .get(
+                    "ml_recommendation_events",
+                    &[
+                        ("select".into(), "event_type,menu_id,source,model_version".into()),
+                        ("limit".into(), "5000".into()),
+                    ],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+            let (mut impressions, mut clicks, mut add_to_cart, mut purchases) = (0i64, 0i64, 0i64, 0i64);
+            let mut top_menus_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
+            for ev in &events {
+                let et = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+                let mid = ev.get("menu_id").and_then(Value::as_str).unwrap_or("").to_string();
+                let entry = top_menus_map.entry(mid).or_insert((0, 0, 0));
+                match et {
+                    "impression" => {
+                        impressions += 1;
+                        entry.0 += 1;
+                    }
+                    "click" => {
+                        clicks += 1;
+                        entry.1 += 1;
+                    }
+                    "add_to_cart" => {
+                        add_to_cart += 1;
+                    }
+                    "purchase" => {
+                        purchases += 1;
+                        entry.2 += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut top_recommended: Vec<Value> = top_menus_map
+                .into_iter()
+                .map(|(mid, (imp, clk, pur))| {
+                    json!({
+                        "menu_id": mid,
+                        "menu_name": menu_names.get(&mid).cloned().unwrap_or(mid.clone()),
+                        "impressions": imp,
+                        "clicks": clk,
+                        "purchases": pur
+                    })
+                })
+                .collect();
+            top_recommended.sort_by(|a, b| {
+                let ai = a.get("impressions").and_then(Value::as_i64).unwrap_or(0);
+                let bi = b.get("impressions").and_then(Value::as_i64).unwrap_or(0);
+                bi.cmp(&ai)
+            });
+            top_recommended.truncate(10);
+
+            let mut segment_affinity: Vec<Value> = Vec::new();
+            if let Some(ref run) = active_run {
+                if let Some(run_id) = run.get("run_id").and_then(Value::as_str) {
+                    segment_affinity = sb
+                        .get(
+                            "ml_segment_menu_affinity",
+                            &[
+                                ("select".into(), "*".into()),
+                                ("run_id".into(), format!("eq.{}", enc(run_id))),
+                                ("order".into(), "order_count.desc".into()),
+                                ("limit".into(), "60".into()),
+                            ],
+                            None,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut row| {
+                            if let Some(mid) = row.get("menu_id").and_then(Value::as_str) {
+                                row["menu_name"] = json!(menu_names.get(mid).cloned().unwrap_or_else(|| mid.to_string()));
+                            }
+                            row
+                        })
+                        .collect();
+                }
+            }
+
+            return Ok(json!({
+                "has_model": active_run.is_some(),
+                "active_run": active_run,
+                "recent_runs": runs,
+                "funnel": {
+                    "impressions": impressions,
+                    "clicks": clicks,
+                    "add_to_cart": add_to_cart,
+                    "purchases": purchases
+                },
+                "top_recommended_menus": top_recommended,
+                "segment_affinity": segment_affinity
+            }));
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        let events = store
+            .get("ml_recommendation_events")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (mut impressions, mut clicks, mut add_to_cart, mut purchases) = (0i64, 0i64, 0i64, 0i64);
+        for ev in &events {
+            match ev.get("event_type").and_then(Value::as_str).unwrap_or("") {
+                "impression" => impressions += 1,
+                "click" => clicks += 1,
+                "add_to_cart" => add_to_cart += 1,
+                "purchase" => purchases += 1,
+                _ => {}
+            }
+        }
+        Ok(json!({
+            "has_model": false,
+            "active_run": Value::Null,
+            "recent_runs": [],
+            "funnel": {
+                "impressions": impressions,
+                "clicks": clicks,
+                "add_to_cart": add_to_cart,
+                "purchases": purchases
+            },
+            "top_recommended_menus": [],
+            "segment_affinity": []
+        }))
+    }
+}
+
+
+impl Db {
+    pub async fn is_username_taken(
+        &self,
+        username: &str,
+        exclude_customer_id: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let norm = username.trim().to_lowercase();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "id,username".into()),
+                ("username".into(), format!("ilike.{}", enc(&exact_identity_pattern(&norm)))),
+                ("limit".into(), "5".into()),
+            ];
+            let res = sb.get("customers", &params, None).await.map_err(|e| {
+                if e.message.contains("username") {
+                    problem(
+                        503,
+                        "Kolom username belum ada di database. Jalankan migrasi 012_customer_username.sql di Supabase.",
+                    )
+                } else {
+                    ApiError::internal(format!("Gagal memeriksa ketersediaan nama pengguna: {}", e.message))
+                }
+            })?;
+            let taken = res
+                .as_array()
+                .map(|arr| {
+                    arr.iter().any(|row| {
+                        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                        exclude_customer_id.map(|ex| ex != id).unwrap_or(true)
+                    })
+                })
+                .unwrap_or(false);
+            return Ok(taken);
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        let taken = store
+            .get("customers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter().any(|row| {
+                    let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    let u = row.get("username").and_then(Value::as_str).unwrap_or("");
+                    u.eq_ignore_ascii_case(&norm)
+                        && exclude_customer_id.map(|ex| ex != id).unwrap_or(true)
+                })
+            })
+            .unwrap_or(false);
+        Ok(taken)
+    }
+
+    pub async fn find_customer_by_username(&self, username: &str) -> Result<Option<Value>, ApiError> {
+        let norm = username.trim().to_lowercase();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        if let Some(sb) = &self.supabase {
+            let params = vec![
+                ("select".into(), "id,auth_user_id,email,username,full_name".into()),
+                ("username".into(), format!("ilike.{}", enc(&exact_identity_pattern(&norm)))),
+                ("limit".into(), "2".into()),
+            ];
+            let res = sb.get("customers", &params, None).await.map_err(|e| {
+                if e.message.contains("username") {
+                    problem(
+                        503,
+                        "Kolom username belum ada di database. Jalankan migrasi 012_customer_username.sql di Supabase.",
+                    )
+                } else {
+                    ApiError::internal(format!("Gagal mencari nama pengguna: {}", e.message))
+                }
+            })?;
+            let rows = res.as_array().cloned().unwrap_or_default();
+            if rows.len() == 1 {
+                return Ok(rows.into_iter().next());
+            }
+            return Ok(None);
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let store = self.read_local_store()?;
+        let matches: Vec<Value> = store
+            .get("customers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                row.get("username")
+                    .and_then(Value::as_str)
+                    .map(|u| u.eq_ignore_ascii_case(&norm))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matches.len() == 1 {
+            Ok(matches.into_iter().next())
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn upsert_initial_customer_on_signup(
+        &self,
+        auth_user_id: &str,
+        email: &str,
+        full_name: &str,
+        username: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if let Some(sb) = &self.supabase {
+            let mut body = json!({
+                "auth_user_id": auth_user_id,
+                "email": email,
+                "auth_provider": "email",
+                "full_name": full_name,
+                "company": "PT BMT",
+                "division": "",
+                "default_location": "",
+                "profile_completed": false
+            });
+            if let Some(u) = username.filter(|s| !s.trim().is_empty()) {
+                body["username"] = json!(u.trim().to_lowercase());
+            }
+            let _ = sb
+                .post(
+                    "customers",
+                    &[("on_conflict".into(), "auth_user_id".into())],
+                    &body,
+                    Some("resolution=merge-duplicates,return=minimal"),
+                )
+                .await;
+            return Ok(());
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        if store.get("customers").and_then(Value::as_array).is_none() {
+            store["customers"] = json!([]);
+        }
+        let now = Utc::now().to_rfc3339();
+        let arr = store["customers"].as_array_mut().unwrap();
+        if let Some(existing) = arr
+            .iter_mut()
+            .find(|c| c.get("auth_user_id").and_then(Value::as_str) == Some(auth_user_id))
+        {
+            existing["full_name"] = json!(full_name);
+            if let Some(u) = username.filter(|s| !s.trim().is_empty()) {
+                existing["username"] = json!(u.trim().to_lowercase());
+            }
+            existing["updated_at"] = json!(now);
+        } else {
+            arr.push(json!({
+                "id": Uuid::new_v4().to_string(),
+                "auth_user_id": auth_user_id,
+                "email": email,
+                "username": username.map(|u| u.trim().to_lowercase()),
+                "auth_provider": "email",
+                "full_name": full_name,
+                "company": "PT BMT",
+                "division": "",
+                "default_location": "",
+                "profile_completed": false,
+                "created_at": now,
+                "updated_at": now
+            }));
+        }
+        self.write_local_store(&store)?;
+        Ok(())
     }
 }

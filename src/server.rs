@@ -1,8 +1,11 @@
 use crate::auth::{extract_bearer_token, AdminUser, AuthConfig};
 use crate::csv_util::{build_kasbon_csv, build_orders_csv, sanitize_for_csv};
+use crate::customer_auth::{CustomerAuthConfig, VerifiedCustomerAuth};
+use crate::customers::{validate_profile_input, validate_username};
 use crate::db::{CreateOrderInput, CreatePaymentOptions, Db, OrderFilters};
 use crate::error::{problem, ApiError};
 use crate::kasbon::{period_bounds, period_bounds_from_values, summarize_kasbon};
+use crate::ml_store::validate_recommendation_event;
 use crate::order_editing::{
     price_checkout_items, validate_customer_name, validate_order_customer_edit, validate_order_edit,
 };
@@ -32,10 +35,57 @@ use tower_http::cors::CorsLayer;
 pub struct AppState {
     pub db: Db,
     pub auth: AuthConfig,
+    pub customer_auth: CustomerAuthConfig,
+    pub http: reqwest::Client,
     pub whatsapp: WhatsappConfig,
 }
 
 pub struct RequireAdmin(pub AdminUser);
+
+pub struct RequireCustomer(pub VerifiedCustomerAuth);
+
+pub struct OptionalCustomer(pub Option<VerifiedCustomerAuth>);
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for RequireCustomer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_hdr = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        let token = extract_bearer_token(auth_hdr).unwrap_or("");
+        let verified = state.customer_auth.verify_token(&state.http, token).await?;
+        Ok(RequireCustomer(verified))
+    }
+}
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for OptionalCustomer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_hdr = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        let Some(token) = extract_bearer_token(auth_hdr) else {
+            return Ok(OptionalCustomer(None));
+        };
+        if token.trim().is_empty() {
+            return Ok(OptionalCustomer(None));
+        }
+        let verified = state.customer_auth.verify_token(&state.http, token).await?;
+        Ok(OptionalCustomer(Some(verified)))
+    }
+}
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for RequireAdmin {
@@ -112,10 +162,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // 1. Auth
         .route("/api/auth/login", post(login_handler))
         .route("/api/admin/login", post(login_handler))
-        // 2. Public
+        // 2. Public & Customer-Authenticated
         .route("/api/health", get(health_handler))
         .route("/api/days", get(days_handler))
+        .route("/api/divisions", get(divisions_handler))
         .route("/api/menu", get(menu_by_day_handler))
+        .route("/api/recommendations", get(recommendations_handler))
+        .route(
+            "/api/recommendations/events",
+            post(recommendation_event_handler),
+        )
+        .route(
+            "/api/customer/auth/register",
+            post(customer_register_handler),
+        )
+        .route("/api/customer/auth/login", post(customer_login_handler))
+        .route("/api/customer/me", get(customer_me_handler))
+        .route("/api/customer/profile", put(customer_update_profile_handler))
+        .route("/api/customer/orders", get(customer_orders_handler))
         .route("/api/orders", post(submit_order_handler))
         .route("/api/orders/payment-status", post(payment_status_handler))
         // 3. WhatsApp Meta Webhook
@@ -194,6 +258,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(admin_update_history_payment_handler)
                 .delete(admin_delete_history_payment_handler),
         )
+        // 10. Admin Divisions, Legacy Identity Mappings & ML Dashboards
+        .route(
+            "/api/admin/divisions",
+            get(admin_get_divisions_handler).post(admin_create_division_handler),
+        )
+        .route(
+            "/api/admin/legacy-mappings",
+            get(admin_get_legacy_mappings_handler).post(admin_create_legacy_mapping_handler),
+        )
+        .route("/api/admin/ml/segments", get(admin_ml_segments_handler))
+        .route(
+            "/api/admin/ml/recommendations",
+            get(admin_ml_recommendations_handler),
+        )
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -259,25 +337,98 @@ async fn menu_by_day_handler(
 
 async fn submit_order_handler(
     State(state): State<Arc<AppState>>,
+    OptionalCustomer(maybe_customer): OptionalCustomer,
     bytes: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let body = parse_body_json(&bytes)?;
 
-    let user_name = body
-        .get("userName")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| problem(400, "Nama pemesan wajib diisi!"))?;
-    let company = body
-        .get("company")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| problem(400, "Perusahaan wajib diisi atau dipilih!"))?;
-    let division = body
-        .get("division")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| problem(400, "Divisi wajib diisi atau dipilih!"))?;
+    if state.customer_auth.require_customer_checkout && maybe_customer.is_none() {
+        return Err(problem(
+            401,
+            "Silakan login akun pelanggan terlebih dahulu sebelum melakukan pemesanan.",
+        ));
+    }
+
+    let (verified_customer_id, user_name, company, division) = if let Some(ref auth_cust) =
+        maybe_customer
+    {
+        let profile = state.db.get_or_create_customer(auth_cust).await?;
+        let profile_completed = profile
+            .get("profile_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !profile_completed {
+            return Err(problem(
+                403,
+                "Profil pelanggan belum lengkap. Silakan lengkapi nama dan divisi sebelum memesan.",
+            ));
+        }
+        let cid = profile
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::internal("customer_id tidak ditemukan."))?
+            .to_string();
+
+        // Tolak jika payload mencoba memanipulasi customer_id milik pelanggan lain
+        if let Some(payload_cid) = body
+            .get("customer_id")
+            .or_else(|| body.get("customerId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if payload_cid != cid {
+                return Err(problem(
+                    403,
+                    "Identitas pelanggan pada request tidak sesuai dengan sesi login Anda.",
+                ));
+            }
+        }
+
+        let pname = profile
+            .get("full_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| problem(403, "Nama profil pelanggan belum lengkap."))?
+            .to_string();
+        let pcomp = profile
+            .get("company")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PT BMT")
+            .to_string();
+        let pdiv = profile
+            .get("division")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| problem(403, "Divisi profil pelanggan belum lengkap."))?
+            .to_string();
+        (Some(cid), pname, pcomp, pdiv)
+    } else {
+        let un = body
+            .get("userName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| problem(400, "Nama pemesan wajib diisi!"))?
+            .to_string();
+        let co = body
+            .get("company")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| problem(400, "Perusahaan wajib diisi atau dipilih!"))?
+            .to_string();
+        let dv = body
+            .get("division")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| problem(400, "Divisi wajib diisi atau dipilih!"))?
+            .to_string();
+        (None, un, co, dv)
+    };
+
     let location = body
         .get("location")
         .and_then(Value::as_str)
@@ -343,14 +494,15 @@ async fn submit_order_handler(
     let new_order = state
         .db
         .create_order(CreateOrderInput {
-            user_name: sanitize_for_csv(user_name),
-            company: sanitize_for_csv(company),
-            division: sanitize_for_csv(division),
+            customer_id: verified_customer_id.clone(),
+            user_name: sanitize_for_csv(&user_name),
+            company: sanitize_for_csv(&company),
+            division: sanitize_for_csv(&division),
             location: sanitize_for_csv(location),
             items: Value::Array(sanitized_items),
             total_price: priced.total,
             order_day,
-            order_date,
+            order_date: order_date.clone(),
             payment_method,
             payment_token,
             notes,
@@ -363,6 +515,47 @@ async fn submit_order_handler(
                 "Gagal menyimpan pesanan. Periksa koneksi dan migrasi database.",
             )
         })?;
+
+    // Catat atribusi pembelian dari rekomendasi jika ada (best-effort, tidak menggagalkan checkout)
+    if let Some(attributions) = body
+        .get("recommendationAttribution")
+        .and_then(Value::as_array)
+    {
+        let ord_num = new_order
+            .get("order_number")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ord_date = new_order
+            .get("order_date")
+            .and_then(Value::as_str)
+            .or(order_date.as_deref())
+            .unwrap_or("");
+        for attr in attributions.iter().take(20) {
+            let menu_id = attr.get("menu_id").and_then(Value::as_str).unwrap_or("").trim();
+            let request_id = attr
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if menu_id.is_empty() || request_id.is_empty() || ord_num.is_empty() {
+                continue;
+            }
+            let ev = json!({
+                "event_id": format!("pur:{ord_num}:{menu_id}"),
+                "menu_id": menu_id,
+                "event_type": "purchase",
+                "request_id": request_id,
+                "model_version": attr.get("model_version").and_then(Value::as_str).unwrap_or("popular_baseline"),
+                "source": attr.get("source").and_then(Value::as_str).unwrap_or("popular_baseline"),
+                "order_number": ord_num,
+                "order_date": ord_date
+            });
+            let _ = state
+                .db
+                .record_recommendation_event(verified_customer_id.as_deref(), &ev)
+                .await;
+        }
+    }
 
     let msg = if new_order.get("payment_status").and_then(Value::as_str) == Some("waiting") {
         "Pesanan menunggu pembayaran."
@@ -1006,4 +1199,377 @@ async fn admin_delete_history_payment_handler(
             )
         })?;
     Ok(Json(json!({ "success": true, "payment": payment })))
+}
+
+
+// =========================================================
+// CUSTOMER AUTH, PROFILE, RECOMMENDATIONS & ADMIN ML HANDLERS
+// =========================================================
+
+async fn divisions_handler(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let divisions = state.db.get_divisions().await?;
+    Ok(Json(json!({ "divisions": divisions })))
+}
+
+async fn customer_me_handler(
+    State(state): State<Arc<AppState>>,
+    RequireCustomer(auth): RequireCustomer,
+) -> Result<Json<Value>, ApiError> {
+    let customer = state.db.get_or_create_customer(&auth).await?;
+    let divisions = state.db.get_divisions().await.unwrap_or_default();
+    let profile_completed = customer
+        .get("profile_completed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(Json(json!({
+        "authenticated": true,
+        "profile_completed": profile_completed,
+        "auth": {
+            "email": auth.email,
+            "provider": auth.provider,
+            "suggested_name": auth.suggested_name
+        },
+        "customer": customer,
+        "divisions": divisions
+    })))
+}
+
+async fn customer_update_profile_handler(
+    State(state): State<Arc<AppState>>,
+    RequireCustomer(auth): RequireCustomer,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let validated = validate_profile_input(&body)?;
+    let customer = state.db.update_customer_profile(&auth, &validated).await?;
+    Ok(Json(json!({
+        "success": true,
+        "message": "Profil pelanggan berhasil disimpan.",
+        "profile_completed": true,
+        "customer": customer
+    })))
+}
+
+async fn customer_orders_handler(
+    State(state): State<Arc<AppState>>,
+    RequireCustomer(auth): RequireCustomer,
+) -> Result<Json<Value>, ApiError> {
+    let customer = state.db.get_or_create_customer(&auth).await?;
+    let customer_id = customer
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::internal("customer_id tidak ditemukan."))?;
+    let (orders, waiting_payments, kasbon_payments) = state
+        .db
+        .get_customer_history_bundle(customer_id, &customer)
+        .await?;
+    Ok(Json(json!({
+        "customer_id": customer_id,
+        "orders": orders,
+        "waiting_payments": waiting_payments,
+        "kasbon_payments": kasbon_payments
+    })))
+}
+
+async fn recommendations_handler(
+    State(state): State<Arc<AppState>>,
+    OptionalCustomer(maybe_customer): OptionalCustomer,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let day = query
+        .get("day")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_indonesian_day_name().to_string());
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 12))
+        .unwrap_or(6);
+
+    let customer_id = if let Some(ref auth) = maybe_customer {
+        state
+            .db
+            .get_or_create_customer(auth)
+            .await
+            .ok()
+            .and_then(|c| c.get("id").and_then(Value::as_str).map(String::from))
+    } else {
+        None
+    };
+
+    let data = state
+        .db
+        .get_recommendations_for_customer(customer_id.as_deref(), &day, limit)
+        .await?;
+    Ok(Json(data))
+}
+
+async fn recommendation_event_handler(
+    State(state): State<Arc<AppState>>,
+    OptionalCustomer(maybe_customer): OptionalCustomer,
+    bytes: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let validated = validate_recommendation_event(&body)?;
+
+    let customer_id = if let Some(ref auth) = maybe_customer {
+        state
+            .db
+            .get_or_create_customer(auth)
+            .await
+            .ok()
+            .and_then(|c| c.get("id").and_then(Value::as_str).map(String::from))
+    } else {
+        None
+    };
+
+    let recorded = state
+        .db
+        .record_recommendation_event(customer_id.as_deref(), &validated)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "success": true,
+            "recorded": recorded
+        })),
+    ))
+}
+
+async fn admin_get_divisions_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(_admin): RequireAdmin,
+) -> Result<Json<Value>, ApiError> {
+    let divisions = state.db.get_divisions().await?;
+    Ok(Json(json!({ "divisions": divisions })))
+}
+
+async fn admin_create_division_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(_admin): RequireAdmin,
+    bytes: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let saved = state.db.create_division(name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "success": true, "division": saved })),
+    ))
+}
+
+async fn admin_get_legacy_mappings_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(_admin): RequireAdmin,
+) -> Result<Json<Value>, ApiError> {
+    let mappings = state.db.list_legacy_mappings().await?;
+    Ok(Json(json!({ "mappings": mappings })))
+}
+
+async fn admin_create_legacy_mapping_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(admin): RequireAdmin,
+    bytes: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let customer_id = body
+        .get("customer_id")
+        .or_else(|| body.get("customerId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let legacy_user_name = body
+        .get("legacy_user_name")
+        .or_else(|| body.get("legacyUserName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let legacy_company = body
+        .get("legacy_company")
+        .or_else(|| body.get("legacyCompany"))
+        .and_then(Value::as_str)
+        .unwrap_or("PT BMT");
+    let legacy_division = body
+        .get("legacy_division")
+        .or_else(|| body.get("legacyDivision"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let notes = body.get("notes").and_then(Value::as_str).unwrap_or("");
+
+    let mapping = state
+        .db
+        .create_legacy_mapping(
+            customer_id,
+            legacy_user_name,
+            legacy_company,
+            legacy_division,
+            notes,
+            &admin.username,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "success": true, "mapping": mapping })),
+    ))
+}
+
+async fn admin_ml_segments_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(_admin): RequireAdmin,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let segment = query.get("segment").map(String::as_str);
+    let search = query.get("search").map(String::as_str);
+    let data = state.db.get_admin_ml_segments(segment, search).await?;
+    Ok(Json(data))
+}
+
+async fn admin_ml_recommendations_handler(
+    State(state): State<Arc<AppState>>,
+    RequireAdmin(_admin): RequireAdmin,
+) -> Result<Json<Value>, ApiError> {
+    let data = state.db.get_admin_ml_recommendations().await?;
+    Ok(Json(data))
+}
+
+
+async fn customer_register_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let full_name = body
+        .get("full_name")
+        .or_else(|| body.get("fullName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if full_name.is_empty() || full_name.chars().count() > 255 {
+        return Err(problem(400, "Nama lengkap wajib diisi saat mendaftar."));
+    }
+
+    let raw_username = body
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let username = if raw_username.is_empty() {
+        None
+    } else {
+        let valid = validate_username(raw_username)?;
+        if state.db.is_username_taken(&valid, None).await? {
+            return Err(problem(
+                409,
+                "Nama pengguna tersebut sudah dipakai. Silakan pilih nama pengguna lain.",
+            ));
+        }
+        Some(valid)
+    };
+
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if email.is_empty() || !email.contains('@') {
+        return Err(problem(400, "Alamat email yang valid wajib diisi."));
+    }
+
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if password.chars().count() < 6 {
+        return Err(problem(400, "Password minimal 6 karakter."));
+    }
+
+    let email_redirect_to = body
+        .get("emailRedirectTo")
+        .or_else(|| body.get("email_redirect_to"))
+        .and_then(Value::as_str);
+
+    let signup_res = state
+        .customer_auth
+        .signup_email_password(
+            &state.http,
+            email,
+            password,
+            full_name,
+            username.as_deref(),
+            email_redirect_to,
+        )
+        .await?;
+
+    let auth_user_id = signup_res
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .or_else(|| signup_res.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if !auth_user_id.is_empty() {
+        let _ = state
+            .db
+            .upsert_initial_customer_on_signup(auth_user_id, email, full_name, username.as_deref())
+            .await;
+    }
+
+    let has_session = signup_res
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "success": true,
+            "needs_email_verification": !has_session,
+            "session": if has_session { signup_res } else { Value::Null }
+        })),
+    ))
+}
+
+async fn customer_login_handler(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body = parse_body_json(&bytes)?;
+    let identifier = body
+        .get("identifier")
+        .or_else(|| body.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+
+    if identifier.is_empty() || password.is_empty() {
+        return Err(problem(
+            400,
+            "Email atau nama pengguna serta password wajib diisi.",
+        ));
+    }
+
+    // Jika tidak mengandung '@', anggap sebagai nama pengguna (username) dan selesaikan email di server.
+    // Email asli tidak pernah dibocorkan ke browser bila password tidak cocok.
+    let resolved_email = if identifier.contains('@') {
+        identifier.to_string()
+    } else {
+        let Some(customer) = state.db.find_customer_by_username(identifier).await? else {
+            return Err(problem(401, "Email/nama pengguna atau password salah."));
+        };
+        customer
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| problem(401, "Email/nama pengguna atau password salah."))?
+            .to_string()
+    };
+
+    let session = state
+        .customer_auth
+        .login_email_password(&state.http, &resolved_email, password)
+        .await?;
+
+    Ok(Json(json!({
+        "success": true,
+        "session": session
+    })))
 }

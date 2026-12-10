@@ -2951,6 +2951,32 @@ impl Db {
                 .await
                 .map_err(|e| ApiError::internal(format!("Gagal membaca profil pelanggan: {}", e.message)))?;
             if let Some(row) = existing.as_array().and_then(|a| a.first()) {
+                // Sinkronkan email/provider bila akun baru saja menautkan Google atau memverifikasi email baru
+                let row_email = row.get("email").and_then(Value::as_str).unwrap_or("");
+                let row_provider = row.get("auth_provider").and_then(Value::as_str).unwrap_or("");
+                let needs_sync = !row_email.eq_ignore_ascii_case(&auth.email)
+                    || (!auth.provider.is_empty() && row_provider != auth.provider);
+                if needs_sync {
+                    if let Some(cid) = row.get("id").and_then(Value::as_str) {
+                        let sync_params = vec![("id".into(), format!("eq.{}", enc(cid)))];
+                        if let Ok(patched) = sb
+                            .patch(
+                                "customers",
+                                &sync_params,
+                                &json!({
+                                    "email": auth.email,
+                                    "auth_provider": auth.provider
+                                }),
+                                Some("return=representation"),
+                            )
+                            .await
+                        {
+                            if let Some(updated_row) = patched.as_array().and_then(|a| a.first()) {
+                                return Ok(updated_row.clone());
+                            }
+                        }
+                    }
+                }
                 return Ok(row.clone());
             }
 

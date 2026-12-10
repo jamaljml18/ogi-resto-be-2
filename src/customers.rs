@@ -4,20 +4,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_DIVISIONS: &[&str] = &[
-    "BPM",
-    "PRODUCTION",
-    "IT",
-    "GA",
-    "TE",
-    "EHS",
-    "QAC",
-    "QAA",
-    "QAI",
-    "HR",
     "ME",
-    "WAREHOUSE",
+    "Production",
+    "PMC",
+    "PE",
+    "Quality",
+    "HR",
+    "BPM",
     "COTG",
-    "MINOS",
+    "Minos",
+    "Logistic",
+    "Finance",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

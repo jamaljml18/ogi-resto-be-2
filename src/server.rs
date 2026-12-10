@@ -1179,21 +1179,56 @@ async fn divisions_handler(State(state): State<Arc<AppState>>) -> Result<Json<Va
 
 async fn customer_me_handler(
     State(state): State<Arc<AppState>>,
-    RequireCustomer(auth): RequireCustomer,
+    RequireCustomer(mut auth): RequireCustomer,
 ) -> Result<Json<Value>, ApiError> {
-    let customer = state.db.get_or_create_customer(&auth).await?;
+    // Jika akun awalnya daftar tanpa email lalu baru saja menautkan Google,
+    // naikkan email utama akun ke email Google terverifikasi secara otomatis.
+    if !auth.has_real_email {
+        if let Some(google_email) = auth.linked_google_email.clone() {
+            if state
+                .customer_auth
+                .admin_upgrade_placeholder_email(&state.http, &auth.auth_user_id, &google_email)
+                .await
+                .is_ok()
+            {
+                auth.email = google_email;
+                auth.has_real_email = true;
+            }
+        }
+    }
+
+    let mut customer = state.db.get_or_create_customer(&auth).await?;
     let divisions = state.db.get_divisions().await.unwrap_or_default();
     let profile_completed = customer
         .get("profile_completed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    let public_email = if auth.has_real_email {
+        auth.email.clone()
+    } else if let Some(ref g) = auth.linked_google_email {
+        g.clone()
+    } else {
+        String::new()
+    };
+    let has_real_email = !public_email.is_empty();
+    if let Some(obj) = customer.as_object_mut() {
+        obj.insert("email".into(), json!(public_email));
+        obj.insert("has_real_email".into(), json!(has_real_email));
+    }
+
     Ok(Json(json!({
         "authenticated": true,
         "profile_completed": profile_completed,
         "auth": {
-            "email": auth.email,
+            "email": public_email,
+            "has_real_email": has_real_email,
             "provider": auth.provider,
-            "suggested_name": auth.suggested_name
+            "providers": auth.providers,
+            "has_google": auth.has_google,
+            "has_password": auth.has_password,
+            "suggested_name": auth.suggested_name,
+            "suggested_username": auth.suggested_username
         },
         "customer": customer,
         "divisions": divisions
@@ -1207,7 +1242,19 @@ async fn customer_update_profile_handler(
 ) -> Result<Json<Value>, ApiError> {
     let body = parse_body_json(&bytes)?;
     let validated = validate_profile_input(&body)?;
-    let customer = state.db.update_customer_profile(&auth, &validated).await?;
+    let mut customer = state.db.update_customer_profile(&auth, &validated).await?;
+    let raw_email = customer
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let has_real_email = !raw_email.is_empty() && !crate::customer_auth::is_placeholder_email(&raw_email);
+    if let Some(obj) = customer.as_object_mut() {
+        if !has_real_email {
+            obj.insert("email".into(), json!(""));
+        }
+        obj.insert("has_real_email".into(), json!(has_real_email));
+    }
     Ok(Json(json!({
         "success": true,
         "message": "Profil pelanggan berhasil disimpan.",
@@ -1431,13 +1478,15 @@ async fn customer_register_handler(
         Some(valid)
     };
 
-    let email = body
+    let raw_email = body
         .get("email")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if email.is_empty() || !email.contains('@') {
-        return Err(problem(400, "Alamat email yang valid wajib diisi."));
+    if !raw_email.is_empty()
+        && (!raw_email.contains('@') || crate::customer_auth::is_placeholder_email(raw_email))
+    {
+        return Err(problem(400, "Format alamat email tidak valid."));
     }
 
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
@@ -1445,6 +1494,68 @@ async fn customer_register_handler(
         return Err(problem(400, "Password minimal 6 karakter."));
     }
 
+    // Mode A: Daftar tanpa email (hanya Nama Lengkap + Nama Pengguna + Password).
+    // Menggunakan Supabase Admin API (email_confirm: true) sehingga tidak mengirim email SMTP
+    // dan 100% bebas dari batas rate-limit email.
+    if raw_email.is_empty() {
+        let Some(ref uname) = username else {
+            return Err(problem(
+                400,
+                "Nama pengguna (username) wajib diisi jika mendaftar tanpa email.",
+            ));
+        };
+        let internal_email = format!(
+            "u.{}{}",
+            uuid::Uuid::new_v4().simple(),
+            crate::customer_auth::PLACEHOLDER_EMAIL_DOMAIN
+        );
+        let created = state
+            .customer_auth
+            .admin_create_username_user(
+                &state.http,
+                &internal_email,
+                password,
+                full_name,
+                uname,
+            )
+            .await?;
+
+        let auth_user_id = created
+            .get("user")
+            .and_then(|u| u.get("id"))
+            .or_else(|| created.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if !auth_user_id.is_empty() {
+            state
+                .db
+                .upsert_initial_customer_on_signup(
+                    auth_user_id,
+                    &internal_email,
+                    full_name,
+                    Some(uname.as_str()),
+                )
+                .await?;
+        }
+
+        let session = state
+            .customer_auth
+            .login_email_password(&state.http, &internal_email, password)
+            .await?;
+
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "success": true,
+                "needs_email_verification": false,
+                "session": session
+            })),
+        ));
+    }
+
+    // Mode B: Daftar dengan email asli (tetap mendukung verifikasi email Supabase Auth).
+    let email = raw_email;
     let email_redirect_to = body
         .get("emailRedirectTo")
         .or_else(|| body.get("email_redirect_to"))
@@ -1515,6 +1626,9 @@ async fn customer_login_handler(
     // Jika tidak mengandung '@', anggap sebagai nama pengguna (username) dan selesaikan email di server.
     // Email asli tidak pernah dibocorkan ke browser bila password tidak cocok.
     let resolved_email = if identifier.contains('@') {
+        if crate::customer_auth::is_placeholder_email(identifier) {
+            return Err(problem(401, "Email/nama pengguna atau password salah."));
+        }
         identifier.to_string()
     } else {
         let Some(customer) = state.db.find_customer_by_username(identifier).await? else {

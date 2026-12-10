@@ -9,6 +9,15 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub const PLACEHOLDER_EMAIL_DOMAIN: &str = "@noemail.ogiresto.local";
+
+pub fn is_placeholder_email(email: &str) -> bool {
+    email
+        .trim()
+        .to_lowercase()
+        .ends_with(PLACEHOLDER_EMAIL_DOMAIN)
+}
+
 #[derive(Debug, Clone)]
 pub struct CustomerAuthConfig {
     pub supabase_url: String,
@@ -22,7 +31,12 @@ pub struct VerifiedCustomerAuth {
     pub auth_user_id: String,
     pub email: String,
     pub email_verified: bool,
+    pub has_real_email: bool,
     pub provider: String,
+    pub providers: Vec<String>,
+    pub has_google: bool,
+    pub has_password: bool,
+    pub linked_google_email: Option<String>,
     pub suggested_name: String,
     pub suggested_username: String,
 }
@@ -157,11 +171,19 @@ impl CustomerAuthConfig {
                 "Email Anda belum diverifikasi. Silakan verifikasi email sebelum menggunakan akun.",
             ));
         }
+        let has_real_email = !is_placeholder_email(&payload.email);
+        let has_google = payload.provider.eq_ignore_ascii_case("google");
+        let has_password = payload.provider.eq_ignore_ascii_case("email");
         Ok(VerifiedCustomerAuth {
             auth_user_id: payload.sub,
             email: payload.email,
             email_verified: payload.email_verified,
-            provider: payload.provider,
+            has_real_email,
+            provider: payload.provider.clone(),
+            providers: vec![payload.provider],
+            has_google,
+            has_password,
+            linked_google_email: None,
             suggested_name: payload.suggested_name,
             suggested_username: String::new(),
         })
@@ -261,6 +283,50 @@ impl CustomerAuthConfig {
             .unwrap_or("email")
             .to_string();
 
+        let mut providers: Vec<String> = Vec::new();
+        if let Some(arr) = user
+            .get("app_metadata")
+            .and_then(|m| m.get("providers"))
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(p) = item.as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+                    if !providers.contains(&p) {
+                        providers.push(p);
+                    }
+                }
+            }
+        }
+        let mut linked_google_email: Option<String> = None;
+        if let Some(identities) = user.get("identities").and_then(Value::as_array) {
+            for ident in identities {
+                if let Some(p) = ident
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !providers.contains(&p) {
+                        providers.push(p.clone());
+                    }
+                    if p == "google" && linked_google_email.is_none() {
+                        linked_google_email = ident
+                            .get("identity_data")
+                            .and_then(|d| d.get("email"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && !is_placeholder_email(s));
+                    }
+                }
+            }
+        }
+        if providers.is_empty() {
+            providers.push(provider.to_lowercase());
+        }
+        let has_google = providers.iter().any(|p| p == "google");
+        let has_password = providers.iter().any(|p| p == "email");
+        let has_real_email = !is_placeholder_email(&email);
+
         let suggested_name = user
             .get("user_metadata")
             .and_then(|m| m.get("full_name").or_else(|| m.get("name")))
@@ -281,7 +347,12 @@ impl CustomerAuthConfig {
             auth_user_id,
             email,
             email_verified,
+            has_real_email,
             provider,
+            providers,
+            has_google,
+            has_password,
+            linked_google_email,
             suggested_name,
             suggested_username,
         })
@@ -349,6 +420,88 @@ impl CustomerAuthConfig {
             ));
         }
         Ok(data)
+    }
+
+    /// Membuat akun pelanggan tanpa email asli melalui Supabase Admin API (service_role).
+    /// Menggunakan alamat internal placeholder `@noemail.ogiresto.local` dengan `email_confirm: true`
+    /// sehingga tidak mengirim email SMTP sama sekali dan bebas dari batas rate-limit email.
+    pub async fn admin_create_username_user(
+        &self,
+        http: &reqwest::Client,
+        internal_email: &str,
+        password: &str,
+        full_name: &str,
+        username: &str,
+    ) -> Result<Value, ApiError> {
+        if !self.is_supabase_configured() {
+            return Err(problem(
+                503,
+                "Supabase Auth belum dikonfigurasi pada backend (SUPABASE_URL & SUPABASE_KEY).",
+            ));
+        }
+        let body = serde_json::json!({
+            "email": internal_email,
+            "password": password,
+            "email_confirm": true,
+            "user_metadata": {
+                "full_name": full_name,
+                "username": username,
+                "no_email_signup": true
+            }
+        });
+
+        let url = format!("{}/auth/v1/admin/users", self.supabase_url);
+        let res = http
+            .post(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| problem(503, "Gagal menghubungi layanan autentikasi Supabase."))?;
+
+        let status = res.status();
+        let data: Value = res.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        if !status.is_success() {
+            return Err(map_supabase_auth_error(
+                status.as_u16(),
+                &data,
+                "Pendaftaran akun gagal.",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Memutakhirkan email placeholder internal menjadi email Google terverifikasi
+    /// setelah pengguna menautkan akun Google lewat mekanisme resmi Supabase Identity Linking.
+    pub async fn admin_upgrade_placeholder_email(
+        &self,
+        http: &reqwest::Client,
+        auth_user_id: &str,
+        verified_email: &str,
+    ) -> Result<(), ApiError> {
+        if !self.is_supabase_configured() || is_placeholder_email(verified_email) {
+            return Ok(());
+        }
+        let url = format!("{}/auth/v1/admin/users/{}", self.supabase_url, auth_user_id);
+        let res = http
+            .put(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Content-Type", "application/json")
+            .json(&serde_json::json!({
+                "email": verified_email,
+                "email_confirm": true
+            }))
+            .send()
+            .await
+            .map_err(|_| problem(503, "Gagal memperbarui email terverifikasi."))?;
+
+        if !res.status().is_success() {
+            return Err(problem(409, "Email tersebut sudah terpakai oleh akun lain."));
+        }
+        Ok(())
     }
 
     pub async fn login_email_password(
@@ -421,7 +574,10 @@ fn map_supabase_auth_error(status: u16, data: &Value, fallback: &str) -> ApiErro
         return problem(400, "Password minimal terdiri dari 6 karakter.");
     }
     if raw.contains("rate limit") {
-        return problem(429, "Terlalu banyak percobaan. Tunggu beberapa saat lalu coba kembali.");
+        return problem(
+            429,
+            "Batas pengiriman email sementara penuh. Kosongkan kolom email untuk daftar langsung dengan Nama Pengguna, atau gunakan Lanjutkan dengan Google.",
+        );
     }
     let msg = data
         .get("msg")

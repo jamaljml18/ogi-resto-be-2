@@ -7,13 +7,16 @@ Server REST API utama untuk aplikasi katering **Ogi Resto v6**, dibangun dengan 
 ## 1. Tanggung Jawab & Fitur Utama (v6)
 
 - **Autentikasi Pelanggan via Supabase Auth (`src/customer_auth.rs`)**:
-  - Verifikasi `Authorization: Bearer <JWT>` langsung terhadap `${SUPABASE_URL}/auth/v1/user` disertai pemeriksaan wajib status email terverifikasi (`403` bila belum verifikasi).
-  - Pendaftaran akun email + nama lengkap + **username unik** (`POST /api/customer/auth/register`) dengan penerusan `?redirect_to=` via query string ke GoTrue Supabase.
+  - Verifikasi `Authorization: Bearer <JWT>` langsung terhadap `${SUPABASE_URL}/auth/v1/user` disertai pemeriksaan status verifikasi serta deteksi provider terhubung (`has_google`, `has_password`, `has_real_email`).
+  - **Pendaftaran Dua Mode (`POST /api/customer/auth/register`)**:
+    - **Daftar Cepat Tanpa Email** (`email` kosong, wajib `username` unik): backend membuat akun via Supabase Admin API (`POST /auth/v1/admin/users`) dengan `email_confirm: true` dan alamat placeholder internal `@noemail.ogiresto.local` (tidak pernah dikirim ke browser) lalu langsung menerbitkan sesi login — **bebas dari batas *rate-limit* email `429`**.
+    - **Daftar dengan Email Asli**: meneruskan pendaftaran ke `/auth/v1/signup?redirect_to=` untuk verifikasi email Supabase Auth.
+  - **Sinkronisasi Identity Linking (Google ↔ Manual)**: saat akun manual menautkan akun Google lewat mekanisme resmi Supabase `linkIdentity`, `GET /api/customer/me` otomatis memutakhirkan email placeholder menjadi email Google terverifikasi (`admin_upgrade_placeholder_email`) serta menyinkronkan `customers.email` & `auth_provider` di database.
   - Login dengan **Email atau Nama Pengguna** (`POST /api/customer/auth/login`): resolusi `username -> email` dilakukan sepenuhnya di sisi server tanpa membocorkan email ketika kredensial salah (`401` generik).
   - Password 100% dikelola oleh Supabase Auth; backend tidak pernah menyimpan hash password pelanggan sendiri.
-- **Profil Identitas Permanen & Isolasi Data (`src/customers.rs`)**:
-  - Setiap pelanggan terhubung ke `customer_id` (UUID stabil), divisi terkelola (`public.divisions`), perusahaan default `PT BMT`, serta pencatatan perubahan otomatis (`initial`, `correction`, `transfer`) pada `customer_profile_audit_logs` tanpa menulis ulang transaksi historis.
-  - Endpoint `GET /api/customer/orders` mengembalikan bundel lengkap khusus `customer_id` yang login: `orders`, `waiting_payments`, dan `kasbon_payments` (terisolasi per pelanggan).
+- **Profil Identitas Permanen, 11 Divisi Resmi, & Isolasi Data (`src/customers.rs`)**:
+  - Setiap pelanggan terhubung ke `customer_id` (UUID stabil), 11 divisi resmi terkelola pada `public.divisions` (`ME`, `Production`, `PMC`, `PE`, `Quality`, `HR`, `BPM`, `COTG`, `Minos`, `Logistic`, `Finance` — migrasi `014`), perusahaan default `PT BMT`, serta pencatatan perubahan otomatis (`initial`, `correction`, `transfer`) melalui RPC atomik tanpa menulis ulang transaksi historis.
+  - Endpoint `GET /api/customer/orders` mengembalikan bundel lengkap khusus `customer_id` yang login: `orders` (beserta status `kasbon_is_paid` per periode), `waiting_payments`, dan `kasbon_payments` (terisolasi ketat per `customer_id`).
 - **Checkout Terverifikasi & Anti-Spoofing**:
   - Saat `REQUIRE_CUSTOMER_AUTH_FOR_CHECKOUT=true`, `POST /api/orders` wajib menyertakan JWT pelanggan yang valid, menolak manipulasi `customer_id` dari payload (`403`), menghitung ulang harga dari master `menus`, menyimpan snapshot nama/perusahaan/divisi, serta mencatat atribusi event pembelian rekomendasi.
 - **Penyajian Hasil Machine Learning & Pencatatan Event (`src/ml_store.rs`)**:
@@ -36,7 +39,9 @@ backend/
 │   ├── 009_customers_auth_profiles.sql    # Tabel customers, divisions, customer_profile_audit_logs
 │   ├── 010_customer_identity_links.sql    # Kolom customer_id nullable, legacy mappings, & RPC WA atomik
 │   ├── 011_ml_pipeline_tables.sql         # Tabel ml_model_runs, ml_customer_segments, recommendations, events
-│   └── 012_customer_username.sql          # Kolom username & indeks unik case-insensitive
+│   ├── 012_customer_username.sql          # Kolom username & indeks unik case-insensitive
+│   ├── 013_customer_security_and_attribution.sql # RPC atomik profil/legacy mapping & atribusi pembelian terverifikasi
+│   └── 014_divisions_official_list.sql    # Penetapan 11 divisi resmi aktif (non-destruktif & idempoten)
 ├── src/
 │   ├── main.rs & lib.rs                   # Bootstrap server Axum & ekspor modul
 │   ├── server.rs                          # Seluruh routing & HTTP handler pelanggan, rekomendasi, & admin
@@ -63,9 +68,9 @@ backend/
 | `GET /api/health` | Publik | Cek status layanan backend. |
 | `GET /api/menus` | Publik | Daftar menu aktif beserta jadwal harian. |
 | `GET /api/divisions` | Publik | Daftar divisi terkelola untuk form profil. |
-| `POST /api/customer/auth/register` | Publik | Daftar akun (Nama Lengkap, Username unik, Email, Password) via Supabase Auth. |
+| `POST /api/customer/auth/register` | Publik | Daftar akun (Nama Lengkap, Username unik, Password, Email opsional) via Supabase Auth / Admin API. |
 | `POST /api/customer/auth/login` | Publik | Login dengan Email **atau** Username + Password via Supabase Auth. |
-| `GET /api/customer/me` | Customer JWT | Mengambil/membuat profil pelanggan, status `profile_completed`, & daftar `divisions`. |
+| `GET /api/customer/me` | Customer JWT | Mengambil/menyinkronkan profil pelanggan, status `has_google`/`has_password`/`has_real_email`, & daftar 11 `divisions`. |
 | `PUT /api/customer/profile` | Customer JWT | Memperbarui nama, username, perusahaan, divisi, & lokasi + audit log. |
 | `GET /api/customer/orders` | Customer JWT | Bundel riwayat milik sendiri (`orders`, `waiting_payments`, `kasbon_payments`). |
 | `POST /api/orders` | Customer JWT* | Membuat pesanan Kasbon atau Cash/Transfer (*wajib JWT saat `REQUIRE_CUSTOMER_AUTH_FOR_CHECKOUT=true`). |
@@ -106,7 +111,7 @@ Salin `.env.example` menjadi `.env`:
 
 ## 5. Migrasi Database, Menjalankan, & Pengujian
 
-Jalankan migrasi `009`, `010`, `011`, dan `012` secara berurutan pada **Supabase SQL Editor** setelah backup database.
+Jalankan migrasi `009`, `010`, `011`, `012`, `013`, dan `014` secara berurutan pada **Supabase SQL Editor** setelah backup database. Agar tombol **Hubungkan Google** di halaman Ubah Profil aktif, nyalakan toggle **Enable Manual Linking** di **Supabase Dashboard → Authentication → Settings / Sign In**.
 
 ```powershell
 # Development (http://localhost:5000)

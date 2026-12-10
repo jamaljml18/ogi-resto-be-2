@@ -43,7 +43,7 @@ flowchart LR
     end
 
     subgraph DB["Penyimpanan Data"]
-        Supabase[("Supabase PostgreSQL\nMigrasi 001-012 + RPC + RLS")]
+        Supabase[("Supabase PostgreSQL\nMigrasi 001-014 + RPC + RLS")]
         LocalJson[("data/store.json\n(Mode Dev/Test Lokal)")]
     end
 
@@ -103,7 +103,7 @@ Frontend menerapkan pola **MVP (Model–View–Presenter)** di dalam `app/` dan 
 | File | Tanggung Jawab |
 | --- | --- |
 | `apiClient.js` | Wrapper `fetch` terpusat (`apiRequest`, `queryString`, `downloadCsv`), menyuntikkan header `Authorization: Bearer <token>`. |
-| `customerAuthModel.js` | Klien Supabase Auth sisi browser: PKCE `S256` + deduplikasi React Strict Mode (`inFlightPkceByCode`), proxy register/login username ke backend, reset password (`?redirect_to=`), refresh token, dan logout. |
+| `customerAuthModel.js` | Klien Supabase Auth sisi browser: PKCE `S256` + deduplikasi React Strict Mode (`inFlightPkceByCode`), proxy register (email opsional) & login username ke backend, `startLinkGoogle` (Identity Linking PKCE), `updateAccountEmail`, `setAccountPassword`, reset password (`?redirect_to=`), refresh token, dan logout. |
 | `customerModel.js` | Klien endpoint profil (`/customer/me`, `/customer/profile`), riwayat pesanan (`/customer/orders`), rekomendasi (`/recommendations`, `/recommendations/events`), divisi, legacy mappings, & analitik ML admin. |
 | `authModel.js` | Login admin (`POST /auth/login`) dan validasi sesi admin (`GET /admin/session`). |
 | `menuModel.js`, `orderModel.js`, `orderEditModel.js`, `kasbonModel.js`, `kasbonReportModel.js`, `waitingPaymentsModel.js`, `paymentHistoryModel.js` | Model operasional katalog, pemesanan, edit pesanan, kasbon bulanan, waiting payments, dan riwayat pembayaran. |
@@ -118,8 +118,8 @@ Frontend menerapkan pola **MVP (Model–View–Presenter)** di dalam `app/` dan 
 | `useOrderSchedulePresenter.js`, `usePendingPaymentPresenter.js`, `useOrderEditorPresenter.js`, `useKasbonPresenter.js`, `useWaitingPaymentsPresenter.js`, `usePaymentHistoryPresenter.js` | State jadwal hari WIB, polling pembayaran Cash, editor pesanan, matriks kasbon, waiting payments, dan riwayat pembayaran. |
 
 ### 2.4 Lapisan Views (`app/views/` & `app/views/admin/`)
-- **Autentikasi & Pelanggan**: `CustomerAuthView`, `ServerHandTicketStage`, `CustomerProfileModalView`, `CustomerOrderHistoryView`, `RecommendationsSectionView`, `CateringView`, `HeaderView`, `TabletopBackdrop`, `WelcomeIntro`, `CulinaryHeroView`, `OrderModeView`, `MenuCatalogView`, `CartFloatingBarView`, `CheckoutModalView`, `SuccessModalView`, `PendingPaymentModal`, `WhatsappPaymentConfirmation`, `BankAccountDetails`.
-- **Admin (`/ogi`)**: `AdminLoginView`, `AdminModalView` (6 tab: `AdminScheduleView`, `AdminOrdersView`, `AdminWaitingPaymentsView`, `AdminKasbonView`, `AdminPaymentHistoryView`, **`AdminMlInsightsView`**), `AdminOrderEditor`, `AdminCustomerNameModal`, `AdminAddMenuView`, `AdminEditMenuView`.
+- **Autentikasi & Pelanggan**: `CustomerAuthView`, `ServerHandTicketStage`, `CustomerProfileModalView` (termasuk kartu *Akses Login & Tautan Akun*), `OgiToastBanner` (toast burgundy terpadu), `CustomerOrderHistoryView`, `RecommendationsSectionView`, `CateringView`, `HeaderView`, `TabletopBackdrop`, `WelcomeIntro`, `CulinaryHeroView`, `OrderModeView`, `MenuCatalogView`, `CartFloatingBarView`, `CheckoutModalView`, `SuccessModalView`, `PendingPaymentModal`, `WhatsappPaymentConfirmation`, `BankAccountDetails`.
+- **Admin (`/ogi` Standalone)**: `AdminLoginView` (desain *Karcis Pengelola `OGI-ADM`* di atas meja makan tanpa buku menu), `AdminModalView` (6 tab: `AdminScheduleView`, `AdminOrdersView`, `AdminWaitingPaymentsView`, `AdminKasbonView`, `AdminPaymentHistoryView`, **`AdminMlInsightsView`** responsif desktop/mobile), `AdminOrderEditor`, `AdminCustomerNameModal`, `AdminAddMenuView`, `AdminEditMenuView`.
 
 ---
 
@@ -132,11 +132,11 @@ Backend ditulis dalam **Rust** menggunakan **Axum 0.7**, **Tokio**, dan **Reqwes
 | --- | --- |
 | `main.rs` & `lib.rs` | Bootstrap `.env`, inisialisasi `Db`, `AuthConfig`, `CustomerAuthConfig`, `WhatsappConfig`, dan ekspor library untuk integration tests. |
 | `server.rs` | Definisi `AppState`, extractor `RequireAdmin`, `RequireCustomer`, `OptionalCustomer`, seluruh route Axum, CORS, dan body limit (`1 MiB`). |
-| `customer_auth.rs` | Verifikasi Bearer JWT pelanggan ke Supabase `/auth/v1/user`, pengecekan wajib `email_verified`, proxy signup (`?redirect_to=`) & login password, serta pemetaan pesan error bahasa Indonesia. |
-| `customers.rs` | Validasi input profil & format `username`, default perusahaan `PT BMT`, dan inferensi otomatis `change_type` (`initial` / `correction` / `transfer`). |
+| `customer_auth.rs` | Verifikasi Bearer JWT pelanggan ke Supabase `/auth/v1/user` (ekstraksi `providers`, `has_google`, `has_password`, `has_real_email`), pembuatan akun cepat tanpa email via Supabase Admin API (`admin_create_username_user` dengan placeholder `@noemail.ogiresto.local` + `email_confirm: true`), upgrade email pasca Google linking (`admin_upgrade_placeholder_email`), proxy signup/login, serta pemetaan pesan error bahasa Indonesia. |
+| `customers.rs` | Daftar 11 divisi resmi (`DEFAULT_DIVISIONS`), validasi input profil & format `username`, default perusahaan `PT BMT`, dan inferensi otomatis `change_type` (`initial` / `correction` / `transfer`). |
 | `ml_store.rs` | Penyajian hasil rekomendasi aktif (`filter_and_hydrate_ml_recommendations`) dengan filter ketersediaan hari real-time & eksklusi `Alat Makan`, fallback *Popularity Baseline* live, validasi/deduplikasi event rekomendasi, serta agregasi analitik ML admin. |
 | `auth.rs` | Token Bearer admin HMAC-SHA256 stateless (24 jam) dengan perbandingan *constant-time* (`subtle`). |
-| `db.rs` | Abstraksi dual-mode: `SupabaseClient` (PostgREST + RPC) dan fallback lokal `data/store.json` (`tokio::sync::Mutex`), termasuk `get_customer_history_bundle`, `find_customer_by_username`, dan `upsert_initial_customer_on_signup`. |
+| `db.rs` | Abstraksi dual-mode: `SupabaseClient` (PostgREST + RPC) dan fallback lokal `data/store.json` (`tokio::sync::Mutex`), termasuk sinkronisasi otomatis email/provider pada `get_or_create_customer`, `get_customer_history_bundle`, `find_customer_by_username`, dan `upsert_initial_customer_on_signup`. |
 | `order_editing.rs`, `order_grouping.rs`, `kasbon.rs`, `waiting_payments.rs`, `payment_history.rs`, `identity.rs`, `csv_util.rs`, `whatsapp_webhook.rs`, `seed_data.rs`, `error.rs` | Logika domain operasional katering, edit ber-`revision`, kasbon bulanan, ekspor CSV aman, dan penanganan error terstruktur. |
 
 ---
@@ -213,9 +213,9 @@ sequenceDiagram
 | `GET` | `/api/days` | Publik | Daftar hari Senin–Minggu & hari aktif WIB. |
 | `GET` | `/api/menu?day=<Hari>` | Publik | Katalog menu aktif sesuai jadwal hari terpilih. |
 | `GET` | `/api/divisions` | Publik | Daftar divisi terkelola untuk form profil. |
-| `POST` | `/api/customer/auth/register` | Publik | Daftar akun (Nama Lengkap, Username unik, Email, Password) via Supabase Auth. |
+| `POST` | `/api/customer/auth/register` | Publik | Daftar akun (Nama Lengkap, Username unik, Password, Email opsional) — langsung aktif tanpa email SMTP bila email kosong. |
 | `POST` | `/api/customer/auth/login` | Publik | Login dengan Email atau Nama Pengguna + Password. |
-| `GET` | `/api/customer/me` | Customer JWT | Ambil/buat profil pelanggan, status kelengkapan, dan daftar divisi. |
+| `GET` | `/api/customer/me` | Customer JWT | Ambil/sinkronkan profil pelanggan, upgrade email Google pasca linking, status `has_google`/`has_password`, dan 11 divisi resmi. |
 | `PUT` | `/api/customer/profile` | Customer JWT | Simpan perubahan profil & username + catat audit log. |
 | `GET` | `/api/customer/orders` | Customer JWT | Bundel riwayat milik sendiri: `orders`, `waiting_payments`, dan `kasbon_payments`. |
 | `POST` | `/api/orders` | Customer JWT* | Submit pesanan (*wajib JWT saat `REQUIRE_CUSTOMER_AUTH_FOR_CHECKOUT=true`). |
@@ -241,7 +241,7 @@ sequenceDiagram
 
 ---
 
-## 5. Struktur Data Lengkap (`migrations/001`–`012`)
+## 5. Struktur Data Lengkap (`migrations/001`–`014`)
 
 ### 5.1 Diagram Relasi Tabel PostgreSQL (Supabase)
 
@@ -330,11 +330,13 @@ erDiagram
     }
 ```
 
-### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`012`)
-1. **`009_customers_auth_profiles.sql`**: membuat `public.customers` (`id` UUID, `auth_user_id` unik ke `auth.users`, `company` default `'PT BMT'`, `division`, `profile_completed`), `public.divisions` (divisi terkelola), dan `public.customer_profile_audit_logs`.
+### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`014`)
+1. **`009_customers_auth_profiles.sql`**: membuat `public.customers` (`id` UUID, `auth_user_id` unik ke `auth.users`, `company` default `'PT BMT'`, `division`, `profile_completed`), `public.divisions` (divisi terkelola), dan `public.customer_profile_history`.
 2. **`010_customer_identity_links.sql`**: menambahkan kolom `customer_id UUID` nullable pada `orders`, `waiting_payments`, `history_payments`, dan `kasbon_payments`; membuat `public.customer_legacy_mappings`; serta memperbarui trigger/RPC (`enforce_cash_waiting_transition`, `create_waiting_order`, `settle_waiting_order`, `record_payment_and_settle_waiting`) agar meneruskan `customer_id` secara atomik dan menandai pencocokan waiting payment yang ambigu (`needs_admin_review`).
 3. **`011_ml_pipeline_tables.sql`**: membuat tabel batch ML (`ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, `ml_recommendation_events`) dengan RLS terkunci khusus `service_role` dan indeks untuk pembacaan cepat backend Rust.
 4. **`012_customer_username.sql`**: menambahkan kolom `username VARCHAR(60)` pada `public.customers` beserta indeks unik *case-insensitive* `uq_customers_username_lower` (`LOWER(BTRIM(username))`) untuk dukungan login menggunakan nama pengguna.
+5. **`013_customer_security_and_attribution.sql`**: menambahkan RPC atomik pembaruan profil + audit (`update_customer_profile_with_history`) dan pemetaan legacy, isolasi riwayat kasbon ketat berdasarkan `customer_id`, serta tabel `ml_order_attributions` + trigger `purchase_verified` yang terverifikasi.
+6. **`014_divisions_official_list.sql`**: menetapkan tepat **11 divisi resmi aktif** (`ME`, `Production`, `PMC`, `PE`, `Quality`, `HR`, `BPM`, `COTG`, `Minos`, `Logistic`, `Finance`) secara non-destruktif & idempoten (`is_active = FALSE` untuk divisi di luar daftar resmi tanpa menyentuh transaksi historis).
 
 ### 5.3 Kunci Identitas & Konsistensi Lintas Komponen
 - **`customer_id` (UUID)**: kunci permanen untuk seluruh transaksi baru, isolasi riwayat pelanggan, segmentasi RFM, dan rekomendasi personal.

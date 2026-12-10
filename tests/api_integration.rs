@@ -1624,3 +1624,143 @@ async fn admin_delete_order_syncs_kasbon_bulanan() {
     assert_eq!(kasbon_after["orders"].as_array().unwrap().len(), 0);
     assert_eq!(kasbon_after["payments"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn admin_waiting_payment_auto_confirm_toggle() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // 1. Default harus false (manual / Bot WA)
+    let (s_get, _, settings_default) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/waiting-payments/settings",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s_get, StatusCode::OK);
+    assert_eq!(settings_default["autoConfirm"], false);
+
+    // Non-admin ditolak (401)
+    let (s_unauth, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/waiting-payments/settings",
+        None,
+        Some(json!({ "autoConfirm": true })),
+    )
+    .await;
+    assert_eq!(s_unauth, StatusCode::UNAUTHORIZED);
+
+    // 2. Saat false, pesanan Cash masuk ke waiting_payments
+    let (s_cash1, _, cash1) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Andi Cash",
+            "company": "PT BMT",
+            "division": "ME",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-10",
+            "paymentMethod": "Cash"
+        })),
+    )
+    .await;
+    assert_eq!(s_cash1, StatusCode::CREATED);
+    assert_eq!(cash1["order"]["payment_status"], "waiting");
+
+    let (s_list1, _, list1) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/waiting-payments",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s_list1, StatusCode::OK);
+    assert_eq!(list1["autoConfirm"], false);
+    assert_eq!(list1["payments"].as_array().unwrap().len(), 1);
+
+    // 3. Aktifkan toggle autoConfirm = true -> pesanan menunggu sebelumnya langsung lunas
+    let (s_on, _, on_res) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/waiting-payments/settings",
+        Some(&token),
+        Some(json!({ "autoConfirm": true })),
+    )
+    .await;
+    assert_eq!(s_on, StatusCode::OK);
+    assert_eq!(on_res["autoConfirm"], true);
+    assert_eq!(on_res["autoSettledCount"], 1);
+
+    // 4. Pesanan Cash baru saat toggle = true langsung berstatus paid tanpa waiting
+    let (s_cash2, _, cash2) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Budi Otomatis",
+            "company": "PT BMT",
+            "division": "Finance",
+            "location": "Office",
+            "items": [{ "id": "m-2", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-10",
+            "paymentMethod": "Cash"
+        })),
+    )
+    .await;
+    assert_eq!(s_cash2, StatusCode::CREATED);
+    assert_eq!(cash2["order"]["payment_status"], "paid");
+    assert!(cash2["order"].get("payment_status_token").is_none());
+
+    let (s_orders, _, orders_res) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/orders?date=2026-12-10",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s_orders, StatusCode::OK);
+    assert_eq!(orders_res["orders"].as_array().unwrap().len(), 2);
+
+    // 5. Matikan kembali toggle (false) -> pesanan Cash berikutnya kembali waiting
+    let (s_off, _, off_res) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/waiting-payments/settings",
+        Some(&token),
+        Some(json!({ "autoConfirm": false })),
+    )
+    .await;
+    assert_eq!(s_off, StatusCode::OK);
+    assert_eq!(off_res["autoConfirm"], false);
+
+    let (s_cash3, _, cash3) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Citra Manual",
+            "company": "PT BMT",
+            "division": "HR",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-10",
+            "paymentMethod": "Cash"
+        })),
+    )
+    .await;
+    assert_eq!(s_cash3, StatusCode::CREATED);
+    assert_eq!(cash3["order"]["payment_status"], "waiting");
+}

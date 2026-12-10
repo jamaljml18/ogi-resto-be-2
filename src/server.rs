@@ -231,6 +231,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(admin_get_waiting_payments_handler),
         )
         .route(
+            "/api/admin/waiting-payments/settings",
+            get(admin_get_waiting_settings_handler).put(admin_update_waiting_settings_handler),
+        )
+        .route(
             "/api/admin/waiting-payments/:orderNumber/pay",
             post(admin_pay_waiting_handler),
         )
@@ -915,6 +919,38 @@ async fn admin_get_waiting_payments_handler(
             )
         })?;
     Ok(Json(data))
+}
+
+async fn admin_get_waiting_settings_handler(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let auto_confirm = state.db.get_waiting_auto_confirm().await;
+    Ok(Json(json!({ "autoConfirm": auto_confirm })))
+}
+
+async fn admin_update_waiting_settings_handler(
+    RequireAdmin(user): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(enabled) = body.get("autoConfirm").and_then(Value::as_bool) else {
+        return Err(problem(
+            400,
+            "Nilai autoConfirm harus berupa boolean (true/false).",
+        ));
+    };
+    let result = state
+        .db
+        .set_waiting_auto_confirm(enabled, &user.username)
+        .await
+        .map_err(|e| {
+            e.into_fallback(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Pengaturan konfirmasi otomatis belum tersimpan.",
+            )
+        })?;
+    Ok(Json(result))
 }
 
 async fn admin_pay_waiting_handler(

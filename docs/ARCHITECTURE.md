@@ -194,7 +194,8 @@ sequenceDiagram
     DB-->>API: Row waiting_payments (status="waiting", customer_id terisi)
     API-->>C: 201 Created { order, payment_status: "waiting" }
 
-    Note over WA: Pelanggan kirim foto transfer + caption 4 baris "/bayar" ke +62 851-8170-0991
+    Note over API,DB: Bila toggle admin waiting_payment_auto_confirm = true (tanpa Bot WA),<br/>backend langsung memanggil settle_waiting_order("pay", "auto-confirm")<br/>sehingga respons langsung payment_status: "paid" dan tercatat di orders.
+    Note over WA: Bila mode default (false), pelanggan kirim foto transfer + caption 4 baris "/bayar" ke +62 851-8170-0991
     WA->>WA: Parse 4 baris & simpan ke antrean lokal terenkripsi (.state/runtime.enc)
     WA->>DB: RPC record_payment_and_settle_waiting(record)
     DB->>DB: Transaksi atomik: insert history_payments; jika tepat 1 waiting cocok -> pindah ke orders (paid)
@@ -231,7 +232,7 @@ sequenceDiagram
 | `GET` | `/api/admin/session` | Validasi sesi token admin aktif. |
 | `GET/POST/PUT/DELETE` | `/api/admin/menus`, `/api/admin/menus/:id`, `/api/admin/menus/schedules` | Kelola master menu & jadwal ketersediaan harian. |
 | `GET/PUT/PATCH/DELETE` | `/api/admin/orders`, `/api/admin/orders/:orderNumber/edit`, `/items`, `/customer`, `/:orderNumber`, `/export-csv` | Riwayat pesanan, edit item/nama ber-`revision`, hapus pesanan atomik + sinkron Kasbon Bulanan, ringkasan, dan ekspor CSV aman. |
-| `GET/POST/DELETE` | `/api/admin/waiting-payments`, `/:orderNumber/pay`, `/:orderNumber` | Daftar menunggu bayar, konfirmasi manual, dan pembatalan. |
+| `GET/PUT/POST/DELETE` | `/api/admin/waiting-payments`, `/settings`, `/:orderNumber/pay`, `/:orderNumber` | Daftar menunggu bayar, toggle konfirmasi otomatis Cash/Transfer (default `false` = manual/Bot WA, `true` = otomatis langsung lunas), konfirmasi manual, dan pembatalan. |
 | `GET/PUT/PATCH` | `/api/admin/kasbon`, `/payments`, `/customer`, `/export-csv` | Matriks kasbon bulanan, toggle pelunasan, edit nama periode, dan CSV. |
 | `GET/POST/PUT/DELETE` | `/api/admin/history-payments`, `/:id` | CRUD riwayat pembayaran (manual/WhatsApp) dengan *soft delete*. |
 | `GET/POST` | `/api/admin/divisions` | Kelola daftar divisi resmi pelanggan. |
@@ -241,7 +242,7 @@ sequenceDiagram
 
 ---
 
-## 5. Struktur Data Lengkap (`migrations/001`–`015`)
+## 5. Struktur Data Lengkap (`migrations/001`–`016`)
 
 ### 5.1 Diagram Relasi Tabel PostgreSQL (Supabase)
 
@@ -330,7 +331,7 @@ erDiagram
     }
 ```
 
-### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`015`)
+### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`016`)
 1. **`009_customers_auth_profiles.sql`**: membuat `public.customers` (`id` UUID, `auth_user_id` unik ke `auth.users`, `company` default `'PT BMT'`, `division`, `profile_completed`), `public.divisions` (divisi terkelola), dan `public.customer_profile_history`.
 2. **`010_customer_identity_links.sql`**: menambahkan kolom `customer_id UUID` nullable pada `orders`, `waiting_payments`, `history_payments`, dan `kasbon_payments`; membuat `public.customer_legacy_mappings`; serta memperbarui trigger/RPC (`enforce_cash_waiting_transition`, `create_waiting_order`, `settle_waiting_order`, `record_payment_and_settle_waiting`) agar meneruskan `customer_id` secara atomik dan menandai pencocokan waiting payment yang ambigu (`needs_admin_review`).
 3. **`011_ml_pipeline_tables.sql`**: membuat tabel batch ML (`ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, `ml_recommendation_events`) dengan RLS terkunci khusus `service_role` dan indeks untuk pembacaan cepat backend Rust.
@@ -338,6 +339,7 @@ erDiagram
 5. **`013_customer_security_and_attribution.sql`**: menambahkan RPC atomik pembaruan profil + audit (`update_customer_profile_with_history`) dan pemetaan legacy, isolasi riwayat kasbon ketat berdasarkan `customer_id`, serta tabel `ml_order_attributions` + trigger `purchase_verified` yang terverifikasi.
 6. **`014_divisions_official_list.sql`**: menetapkan tepat **11 divisi resmi aktif** (`ME`, `Production`, `PMC`, `PE`, `Quality`, `HR`, `BPM`, `COTG`, `Minos`, `Logistic`, `Finance`) secara non-destruktif & idempoten (`is_active = FALSE` untuk divisi di luar daftar resmi tanpa menyentuh transaksi historis).
 7. **`015_admin_delete_order.sql`**: menambahkan RPC atomik `delete_order_and_sync_kasbon(p_order_number, p_actor)` (khusus `service_role`) dengan *advisory lock* per periode karyawan untuk menghapus `order_item_changes` (`ON DELETE RESTRICT`), atribusi/event `purchase` ML terkait, baris `orders`, serta otomatis memperbarui atau menghapus `kasbon_payments` bila pesanan berstatus `Kasbon`.
+8. **`016_app_settings_waiting_auto.sql`**: menambahkan tabel key-value `public.app_settings` (RLS khusus `service_role`) dengan nilai awal `waiting_payment_auto_confirm = {"enabled": false}`. Ketika admin mengaktifkannya (`true`) lewat `PUT /api/admin/waiting-payments/settings`, backend langsung melunasi pesanan `waiting_payments` yang sedang menunggu dan otomatis memanggil `settle_waiting_order(..., 'pay', 'auto-confirm')` pada setiap pesanan Cash/Transfer baru agar langsung masuk ke `orders` tanpa bergantung pada Bot WhatsApp (tetap mematuhi trigger `enforce_cash_waiting_transition` serta fallback aman ke state in-memory bila migrasi belum dijalankan).
 
 ### 5.3 Kunci Identitas & Konsistensi Lintas Komponen
 - **`customer_id` (UUID)**: kunci permanen untuk seluruh transaksi baru, isolasi riwayat pelanggan, segmentasi RFM, dan rekomendasi personal.

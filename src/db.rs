@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -114,6 +115,15 @@ pub struct Db {
     config: DbConfig,
     supabase: Option<SupabaseClient>,
     local_lock: Mutex<()>,
+    auto_confirm_waiting: AtomicBool,
+}
+
+const WAITING_AUTO_CONFIRM_KEY: &str = "waiting_payment_auto_confirm";
+
+fn is_missing_settings_table(err: &PgError) -> bool {
+    matches!(err.code.as_deref(), Some("PGRST205") | Some("42P01"))
+        || err.message.contains("app_settings")
+        || err.message.contains("Could not find the table")
 }
 
 fn enc(value: &str) -> String {
@@ -321,6 +331,7 @@ impl Db {
             config,
             supabase,
             local_lock: Mutex::new(()),
+            auto_confirm_waiting: AtomicBool::new(false),
         }
     }
 
@@ -1160,11 +1171,191 @@ impl Db {
     // =========================================================
     // WAITING PAYMENTS
     // =========================================================
+    pub async fn get_waiting_auto_confirm(&self) -> bool {
+        if let Some(sb) = &self.supabase {
+            match sb
+                .get(
+                    "app_settings",
+                    &[
+                        ("select".into(), "value".into()),
+                        ("key".into(), format!("eq.{WAITING_AUTO_CONFIRM_KEY}")),
+                    ],
+                    Some((0, 0)),
+                )
+                .await
+            {
+                Ok(data) => {
+                    let enabled = data
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|row| row.get("value"))
+                        .and_then(|v| v.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.auto_confirm_waiting.store(enabled, Ordering::Relaxed);
+                    return enabled;
+                }
+                Err(_) => {
+                    return self.auto_confirm_waiting.load(Ordering::Relaxed);
+                }
+            }
+        }
+
+        let _guard = self.local_lock.lock().await;
+        let enabled = self
+            .read_local_store()
+            .ok()
+            .and_then(|store| {
+                store
+                    .get("app_settings")
+                    .and_then(|s| s.get(WAITING_AUTO_CONFIRM_KEY))
+                    .and_then(|entry| entry.get("enabled"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        self.auto_confirm_waiting.store(enabled, Ordering::Relaxed);
+        enabled
+    }
+
+    pub async fn set_waiting_auto_confirm(
+        &self,
+        enabled: bool,
+        admin: &str,
+    ) -> Result<Value, ApiError> {
+        self.require_kasbon_backend_key()?;
+        if self.config.is_supabase_configured() && self.supabase.is_none() {
+            return Err(waiting_failure(None));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let actor = if admin.trim().is_empty() {
+            "admin"
+        } else {
+            admin.trim()
+        };
+        let mut persisted = true;
+
+        if let Some(sb) = &self.supabase {
+            let row = json!({
+                "key": WAITING_AUTO_CONFIRM_KEY,
+                "value": { "enabled": enabled },
+                "updated_at": now,
+                "updated_by": actor
+            });
+            match sb
+                .post(
+                    "app_settings",
+                    &[("on_conflict".into(), "key".into())],
+                    &row,
+                    Some("resolution=merge-duplicates,return=representation"),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if is_missing_settings_table(&err) => {
+                    persisted = false;
+                }
+                Err(err) => return Err(waiting_failure(Some(&err))),
+            }
+        } else {
+            let _guard = self.local_lock.lock().await;
+            let mut store = self.read_local_store()?;
+            if store.get("app_settings").and_then(Value::as_object).is_none() {
+                store["app_settings"] = json!({});
+            }
+            if let Some(settings) = store["app_settings"].as_object_mut() {
+                settings.insert(
+                    WAITING_AUTO_CONFIRM_KEY.to_string(),
+                    json!({
+                        "enabled": enabled,
+                        "updated_at": now,
+                        "updated_by": actor
+                    }),
+                );
+            }
+            self.write_local_store(&store)?;
+        }
+
+        self.auto_confirm_waiting.store(enabled, Ordering::Relaxed);
+
+        let mut auto_settled_count: usize = 0;
+        if enabled {
+            let pending_numbers: Vec<String> = if let Some(sb) = &self.supabase {
+                let data = sb
+                    .get(
+                        "waiting_payments",
+                        &[
+                            ("select".into(), "order_number".into()),
+                            ("order".into(), "created_at.asc,id.asc".into()),
+                        ],
+                        None,
+                    )
+                    .await
+                    .map_err(|e| waiting_failure(Some(&e)))?;
+                data.as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|row| {
+                                row.get("order_number")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                let _guard = self.local_lock.lock().await;
+                let store = self.read_local_store()?;
+                store
+                    .get("waiting_payments")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|row| {
+                                row.get("order_number")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+            let settle_actor = format!("auto-confirm:{actor}");
+            for ord_num in pending_numbers {
+                match self
+                    .settle_waiting_payment(&ord_num, "pay", &settle_actor)
+                    .await
+                {
+                    Ok(res) => {
+                        if res.get("status").and_then(Value::as_str) == Some("paid") {
+                            auto_settled_count += 1;
+                        }
+                    }
+                    Err(err) if err.status == axum::http::StatusCode::NOT_FOUND
+                        || err.status == axum::http::StatusCode::CONFLICT =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(json!({
+            "success": true,
+            "autoConfirm": enabled,
+            "autoSettledCount": auto_settled_count,
+            "persisted": persisted
+        }))
+    }
+
     pub async fn get_waiting_payments(&self, page: usize) -> Result<Value, ApiError> {
         self.require_kasbon_backend_key()?;
         if self.config.is_supabase_configured() && self.supabase.is_none() {
             return Err(waiting_failure(None));
         }
+        let auto_confirm = self.get_waiting_auto_confirm().await;
         let offset = (page.saturating_sub(1)) * 50;
         let rows: Vec<Value> = if let Some(sb) = &self.supabase {
             let data = sb
@@ -1204,7 +1395,12 @@ impl Db {
 
         let has_more = rows.len() > 50;
         let payments: Vec<Value> = rows.into_iter().take(50).collect();
-        Ok(json!({ "payments": payments, "hasMore": has_more, "page": page }))
+        Ok(json!({
+            "payments": payments,
+            "hasMore": has_more,
+            "page": page,
+            "autoConfirm": auto_confirm
+        }))
     }
 
     pub async fn settle_waiting_payment(
@@ -2744,11 +2940,21 @@ impl Db {
                 waiting_row
             };
 
-            let p_status = waiting
+            let mut p_status = waiting
                 .get("payment_status")
                 .and_then(Value::as_str)
                 .unwrap_or("waiting")
                 .to_string();
+            if p_status == "waiting" && self.get_waiting_auto_confirm().await {
+                let waiting_num = waiting
+                    .get("order_number")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&order_number)
+                    .to_string();
+                self.settle_waiting_payment(&waiting_num, "pay", "auto-confirm")
+                    .await?;
+                p_status = "paid".to_string();
+            }
             if let Some(map) = waiting.as_object_mut() {
                 map.insert("payment_status".to_string(), Value::String(p_status.clone()));
                 if p_status == "waiting" {
@@ -2756,6 +2962,8 @@ impl Db {
                         "payment_status_token".to_string(),
                         Value::String(status_token),
                     );
+                } else {
+                    map.remove("payment_status_token");
                 }
             }
             return Ok(waiting);

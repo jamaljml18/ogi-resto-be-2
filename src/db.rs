@@ -719,6 +719,286 @@ impl Db {
         Ok(updated_order)
     }
 
+    /// Menghapus pesanan dari tabel `orders` beserta audit/atribusi terkait,
+    /// serta menyinkronkan/menghapus data `kasbon_payments` pada Kasbon Bulanan.
+    pub async fn delete_order(&self, number: &str, admin: &str) -> Result<Value, ApiError> {
+        order_reference(Some(number))?;
+        self.require_kasbon_backend_key()?;
+        if self.config.is_supabase_configured() && self.supabase.is_none() {
+            return Err(ApiError::service_unavailable(
+                "Koneksi database belum siap untuk menghapus pesanan.",
+            ));
+        }
+
+        if let Some(sb) = &self.supabase {
+            // Jalur utama: RPC atomik PostgreSQL (migrasi 015)
+            match sb
+                .rpc(
+                    "delete_order_and_sync_kasbon",
+                    &json!({
+                        "p_order_number": number,
+                        "p_actor": admin
+                    }),
+                )
+                .await
+            {
+                Ok(data) if !data.is_null() => return Ok(data),
+                Ok(_) => {
+                    return Err(ApiError::from_u16(404, "Pesanan tidak ditemukan."));
+                }
+                Err(err) => {
+                    let msg_upper = err.message.to_uppercase();
+                    if msg_upper.contains("ORDER_NOT_FOUND") {
+                        return Err(ApiError::from_u16(404, "Pesanan tidak ditemukan."));
+                    }
+                    // Fallback aman lewat PostgREST bila migrasi 015 belum dijalankan di Supabase
+                    let is_missing_rpc = matches!(
+                        err.code.as_deref(),
+                        Some("PGRST202") | Some("42883")
+                    ) || err.message.contains("delete_order_and_sync_kasbon");
+                    if !is_missing_rpc {
+                        return Err(ApiError::service_unavailable(format!(
+                            "Gagal menghapus pesanan: {}",
+                            err.message
+                        )));
+                    }
+                }
+            }
+
+            // Fallback PostgREST terurut
+            let fetched = sb
+                .get(
+                    "orders",
+                    &[
+                        ("select".into(), "*".into()),
+                        ("order_number".into(), format!("eq.{}", enc(number))),
+                        ("limit".into(), "1".into()),
+                    ],
+                    None,
+                )
+                .await
+                .map_err(|e| ApiError::service_unavailable(e.message))?;
+            let Some(order_row) = fetched.as_array().and_then(|a| a.first()).cloned() else {
+                return Err(ApiError::from_u16(404, "Pesanan tidak ditemukan."));
+            };
+
+            let order_id = order_row
+                .get("id")
+                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+                .ok_or_else(|| ApiError::internal("ID pesanan tidak valid."))?;
+
+            // 1. Hapus dependensi FK ON DELETE RESTRICT & atribusi ML
+            let _ = sb
+                .delete("order_item_changes", &[("order_id".into(), format!("eq.{}", enc(&order_id)))])
+                .await;
+            let _ = sb
+                .delete("ml_order_attributions", &[("order_number".into(), format!("eq.{}", enc(number)))])
+                .await;
+            let _ = sb
+                .delete(
+                    "ml_recommendation_events",
+                    &[
+                        ("event_type".into(), "eq.purchase".into()),
+                        ("order_number".into(), format!("eq.{}", enc(number))),
+                    ],
+                )
+                .await;
+
+            // 2. Hapus pesanan dari public.orders
+            sb.delete("orders", &[("id".into(), format!("eq.{}", enc(&order_id)))])
+                .await
+                .map_err(|e| ApiError::service_unavailable(format!("Gagal menghapus pesanan: {}", e.message)))?;
+
+            // 3. Sinkronkan Kasbon Bulanan apabila pesanan adalah Kasbon
+            let is_kasbon = order_row
+                .get("payment_method")
+                .and_then(Value::as_str)
+                .map(|m| m.eq_ignore_ascii_case("Kasbon"))
+                .unwrap_or(false);
+            let mut remaining_kasbon: i64 = 0;
+            let mut kasbon_deleted = false;
+
+            if is_kasbon {
+                let order_date = order_row
+                    .get("order_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if order_date.len() >= 7 {
+                    let year = &order_date[0..4];
+                    let month = &order_date[5..7];
+                    if let Ok(bounds) = period_bounds(Some(month), Some(year)) {
+                        let emp_key = order_employee_key(&order_row);
+                        let month_orders = sb
+                            .get(
+                                "orders",
+                                &[
+                                    ("select".into(), "user_name,company,division,total_price,payment_method,order_date".into()),
+                                    ("payment_method".into(), "eq.Kasbon".into()),
+                                    ("order_date".into(), format!("gte.{}", bounds.period)),
+                                    ("order_date".into(), format!("lt.{}", bounds.next_month)),
+                                ],
+                                None,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+
+                        remaining_kasbon = month_orders
+                            .iter()
+                            .filter(|o| order_employee_key(o) == emp_key)
+                            .map(|o| o.get("total_price").and_then(Value::as_i64).unwrap_or(0))
+                            .sum();
+
+                        if remaining_kasbon <= 0 {
+                            let _ = sb
+                                .delete(
+                                    "kasbon_payments",
+                                    &[
+                                        ("employee_key".into(), format!("eq.{}", enc(&emp_key))),
+                                        ("period_month".into(), format!("eq.{}", enc(&bounds.period))),
+                                    ],
+                                )
+                                .await;
+                            kasbon_deleted = true;
+                        } else {
+                            let _ = sb
+                                .patch(
+                                    "kasbon_payments",
+                                    &[
+                                        ("employee_key".into(), format!("eq.{}", enc(&emp_key))),
+                                        ("period_month".into(), format!("eq.{}", enc(&bounds.period))),
+                                    ],
+                                    &json!({
+                                        "kasbon_amount": remaining_kasbon,
+                                        "updated_at": Utc::now().to_rfc3339(),
+                                        "updated_by": admin
+                                    }),
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            return Ok(json!({
+                "deleted": true,
+                "order": order_row,
+                "is_kasbon": is_kasbon,
+                "remaining_kasbon": remaining_kasbon,
+                "kasbon_record_deleted": kasbon_deleted
+            }));
+        }
+
+        // Mode Local JSON Store (development & automated tests)
+        let _guard = self.local_lock.lock().await;
+        let mut store = self.read_local_store()?;
+        let order_idx = store
+            .get("orders")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .position(|o| o.get("order_number").and_then(Value::as_str) == Some(number))
+            })
+            .ok_or_else(|| ApiError::from_u16(404, "Pesanan tidak ditemukan."))?;
+
+        let removed = store["orders"]
+            .as_array_mut()
+            .unwrap()
+            .remove(order_idx);
+
+        if let Some(arr) = store.get_mut("order_item_changes").and_then(Value::as_array_mut) {
+            arr.retain(|c| c.get("order_number").and_then(Value::as_str) != Some(number));
+        }
+        if let Some(arr) = store.get_mut("ml_order_attributions").and_then(Value::as_array_mut) {
+            arr.retain(|c| c.get("order_number").and_then(Value::as_str) != Some(number));
+        }
+        if let Some(arr) = store.get_mut("ml_recommendation_events").and_then(Value::as_array_mut) {
+            arr.retain(|e| {
+                !(e.get("event_type").and_then(Value::as_str) == Some("purchase")
+                    && e.get("order_number").and_then(Value::as_str) == Some(number))
+            });
+        }
+
+        let is_kasbon = removed
+            .get("payment_method")
+            .and_then(Value::as_str)
+            .map(|m| m.eq_ignore_ascii_case("Kasbon"))
+            .unwrap_or(false);
+        let mut remaining_kasbon: i64 = 0;
+        let mut kasbon_deleted = false;
+
+        if is_kasbon {
+            let order_date = removed
+                .get("order_date")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if order_date.len() >= 7 {
+                let year = &order_date[0..4];
+                let month = &order_date[5..7];
+                if let Ok(bounds) = period_bounds(Some(month), Some(year)) {
+                    let emp_key = order_employee_key(&removed);
+                    remaining_kasbon = store
+                        .get("orders")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|o| {
+                                    o.get("payment_method")
+                                        .and_then(Value::as_str)
+                                        .map(|m| m.eq_ignore_ascii_case("Kasbon"))
+                                        .unwrap_or(false)
+                                        && o.get("order_date")
+                                            .and_then(Value::as_str)
+                                            .map(|d| d >= bounds.period.as_str() && d < bounds.next_month.as_str())
+                                            .unwrap_or(false)
+                                        && order_employee_key(o) == emp_key
+                                })
+                                .map(|o| o.get("total_price").and_then(Value::as_i64).unwrap_or(0))
+                                .sum()
+                        })
+                        .unwrap_or(0);
+
+                    if let Some(kp_arr) = store
+                        .get_mut("kasbon_payments")
+                        .and_then(Value::as_array_mut)
+                    {
+                        if remaining_kasbon <= 0 {
+                            kp_arr.retain(|p| {
+                                !(p.get("employee_key").and_then(Value::as_str) == Some(emp_key.as_str())
+                                    && p.get("period_month").and_then(Value::as_str)
+                                        == Some(bounds.period.as_str()))
+                            });
+                            kasbon_deleted = true;
+                        } else {
+                            let now = Utc::now().to_rfc3339();
+                            for p in kp_arr.iter_mut() {
+                                if p.get("employee_key").and_then(Value::as_str) == Some(emp_key.as_str())
+                                    && p.get("period_month").and_then(Value::as_str)
+                                        == Some(bounds.period.as_str())
+                                {
+                                    p["kasbon_amount"] = json!(remaining_kasbon);
+                                    p["updated_at"] = json!(now);
+                                    p["updated_by"] = json!(admin);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.write_local_store(&store)?;
+        Ok(json!({
+            "deleted": true,
+            "order": removed,
+            "is_kasbon": is_kasbon,
+            "remaining_kasbon": remaining_kasbon,
+            "kasbon_record_deleted": kasbon_deleted
+        }))
+    }
+
     pub async fn edit_order_items(
         &self,
         number: &str,

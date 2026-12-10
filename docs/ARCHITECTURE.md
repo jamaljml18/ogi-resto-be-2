@@ -43,7 +43,7 @@ flowchart LR
     end
 
     subgraph DB["Penyimpanan Data"]
-        Supabase[("Supabase PostgreSQL\nMigrasi 001-014 + RPC + RLS")]
+        Supabase[("Supabase PostgreSQL\nMigrasi 001-015 + RPC + RLS")]
         LocalJson[("data/store.json\n(Mode Dev/Test Lokal)")]
     end
 
@@ -230,7 +230,7 @@ sequenceDiagram
 | --- | --- | --- |
 | `GET` | `/api/admin/session` | Validasi sesi token admin aktif. |
 | `GET/POST/PUT/DELETE` | `/api/admin/menus`, `/api/admin/menus/:id`, `/api/admin/menus/schedules` | Kelola master menu & jadwal ketersediaan harian. |
-| `GET/PUT/PATCH` | `/api/admin/orders`, `/api/admin/orders/:orderNumber/edit`, `/items`, `/customer`, `/export-csv` | Riwayat pesanan, edit item/nama ber-`revision`, ringkasan, dan ekspor CSV aman. |
+| `GET/PUT/PATCH/DELETE` | `/api/admin/orders`, `/api/admin/orders/:orderNumber/edit`, `/items`, `/customer`, `/:orderNumber`, `/export-csv` | Riwayat pesanan, edit item/nama ber-`revision`, hapus pesanan atomik + sinkron Kasbon Bulanan, ringkasan, dan ekspor CSV aman. |
 | `GET/POST/DELETE` | `/api/admin/waiting-payments`, `/:orderNumber/pay`, `/:orderNumber` | Daftar menunggu bayar, konfirmasi manual, dan pembatalan. |
 | `GET/PUT/PATCH` | `/api/admin/kasbon`, `/payments`, `/customer`, `/export-csv` | Matriks kasbon bulanan, toggle pelunasan, edit nama periode, dan CSV. |
 | `GET/POST/PUT/DELETE` | `/api/admin/history-payments`, `/:id` | CRUD riwayat pembayaran (manual/WhatsApp) dengan *soft delete*. |
@@ -241,7 +241,7 @@ sequenceDiagram
 
 ---
 
-## 5. Struktur Data Lengkap (`migrations/001`–`014`)
+## 5. Struktur Data Lengkap (`migrations/001`–`015`)
 
 ### 5.1 Diagram Relasi Tabel PostgreSQL (Supabase)
 
@@ -330,13 +330,14 @@ erDiagram
     }
 ```
 
-### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`014`)
+### 5.2 Ringkasan Migrasi Tambahan v6 (`009`–`015`)
 1. **`009_customers_auth_profiles.sql`**: membuat `public.customers` (`id` UUID, `auth_user_id` unik ke `auth.users`, `company` default `'PT BMT'`, `division`, `profile_completed`), `public.divisions` (divisi terkelola), dan `public.customer_profile_history`.
 2. **`010_customer_identity_links.sql`**: menambahkan kolom `customer_id UUID` nullable pada `orders`, `waiting_payments`, `history_payments`, dan `kasbon_payments`; membuat `public.customer_legacy_mappings`; serta memperbarui trigger/RPC (`enforce_cash_waiting_transition`, `create_waiting_order`, `settle_waiting_order`, `record_payment_and_settle_waiting`) agar meneruskan `customer_id` secara atomik dan menandai pencocokan waiting payment yang ambigu (`needs_admin_review`).
 3. **`011_ml_pipeline_tables.sql`**: membuat tabel batch ML (`ml_model_runs`, `ml_customer_segments`, `ml_customer_recommendations`, `ml_recommendation_events`) dengan RLS terkunci khusus `service_role` dan indeks untuk pembacaan cepat backend Rust.
 4. **`012_customer_username.sql`**: menambahkan kolom `username VARCHAR(60)` pada `public.customers` beserta indeks unik *case-insensitive* `uq_customers_username_lower` (`LOWER(BTRIM(username))`) untuk dukungan login menggunakan nama pengguna.
 5. **`013_customer_security_and_attribution.sql`**: menambahkan RPC atomik pembaruan profil + audit (`update_customer_profile_with_history`) dan pemetaan legacy, isolasi riwayat kasbon ketat berdasarkan `customer_id`, serta tabel `ml_order_attributions` + trigger `purchase_verified` yang terverifikasi.
 6. **`014_divisions_official_list.sql`**: menetapkan tepat **11 divisi resmi aktif** (`ME`, `Production`, `PMC`, `PE`, `Quality`, `HR`, `BPM`, `COTG`, `Minos`, `Logistic`, `Finance`) secara non-destruktif & idempoten (`is_active = FALSE` untuk divisi di luar daftar resmi tanpa menyentuh transaksi historis).
+7. **`015_admin_delete_order.sql`**: menambahkan RPC atomik `delete_order_and_sync_kasbon(p_order_number, p_actor)` (khusus `service_role`) dengan *advisory lock* per periode karyawan untuk menghapus `order_item_changes` (`ON DELETE RESTRICT`), atribusi/event `purchase` ML terkait, baris `orders`, serta otomatis memperbarui atau menghapus `kasbon_payments` bila pesanan berstatus `Kasbon`.
 
 ### 5.3 Kunci Identitas & Konsistensi Lintas Komponen
 - **`customer_id` (UUID)**: kunci permanen untuk seluruh transaksi baru, isolasi riwayat pelanggan, segmentasi RFM, dan rekomendasi personal.

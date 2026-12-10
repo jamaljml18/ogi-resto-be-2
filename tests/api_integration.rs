@@ -1509,3 +1509,118 @@ async fn local_purchase_waits_for_settlement_and_is_idempotent() {
     let purchases=read()["ml_recommendation_events"].as_array().unwrap().iter().filter(|e| e["event_type"]=="purchase").cloned().collect::<Vec<_>>();
     assert_eq!(purchases.len(),1);assert_eq!(purchases[0]["purchase_verified"],true);
 }
+
+#[tokio::test]
+async fn admin_delete_order_syncs_kasbon_bulanan() {
+    let app = create_test_app();
+    let token = app.auth.generate_token("ogi");
+
+    // 1. Buat 2 pesanan Kasbon pada bulan yang sama untuk karyawan yang sama
+    let (s1, _, r1) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Deden",
+            "company": "PT BMT",
+            "division": "Production",
+            "location": "Office",
+            "items": [{ "id": "m-1", "qty": 1 }],
+            "orderDay": "Kamis",
+            "orderDate": "2026-12-03",
+            "paymentMethod": "Kasbon"
+        })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+    let ord1 = r1["order"]["order_number"].as_str().unwrap().to_string();
+
+    let (s2, _, r2) = send_json(
+        &app.router,
+        Method::POST,
+        "/api/orders",
+        None,
+        Some(json!({
+            "userName": "Deden",
+            "company": "PT BMT",
+            "division": "Production",
+            "location": "Office",
+            "items": [{ "id": "m-2", "qty": 1 }],
+            "orderDay": "Jumat",
+            "orderDate": "2026-12-04",
+            "paymentMethod": "Kasbon"
+        })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED);
+    let ord2 = r2["order"]["order_number"].as_str().unwrap().to_string();
+
+    // 2. Non-admin tidak boleh menghapus pesanan -> 401
+    let (unauth, _, _) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/orders/{ord1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unauth, StatusCode::UNAUTHORIZED);
+
+    // 3. Catat status pembayaran kasbon bulanan
+    let emp_key = employee_key("Deden", "PT BMT", "Production");
+    let (sp, _, _) = send_json(
+        &app.router,
+        Method::PUT,
+        "/api/admin/kasbon/payment",
+        Some(&token),
+        Some(json!({
+            "month": 12,
+            "year": 2026,
+            "employeeKey": emp_key,
+            "isPaid": true
+        })),
+    )
+    .await;
+    assert_eq!(sp, StatusCode::OK);
+
+    // 4. Hapus pesanan pertama -> sisa kasbon berkurang, baris kasbon_payments diperbarui
+    let (sd1, _, d1) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/orders/{ord1}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(sd1, StatusCode::OK);
+    assert_eq!(d1["deleted"], true);
+    assert_eq!(d1["is_kasbon"], true);
+    assert_eq!(d1["remaining_kasbon"], 3000);
+    assert_eq!(d1["kasbon_record_deleted"], false);
+
+    // 5. Hapus pesanan kedua (terakhir) -> kasbon bulanan kosong & kasbon_payments ikut terhapus
+    let (sd2, _, d2) = send_json(
+        &app.router,
+        Method::DELETE,
+        &format!("/api/admin/orders/{ord2}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(sd2, StatusCode::OK);
+    assert_eq!(d2["remaining_kasbon"], 0);
+    assert_eq!(d2["kasbon_record_deleted"], true);
+
+    let (sk, _, kasbon_after) = send_json(
+        &app.router,
+        Method::GET,
+        "/api/admin/kasbon?month=12&year=2026",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(sk, StatusCode::OK);
+    assert_eq!(kasbon_after["orders"].as_array().unwrap().len(), 0);
+    assert_eq!(kasbon_after["payments"].as_array().unwrap().len(), 0);
+}

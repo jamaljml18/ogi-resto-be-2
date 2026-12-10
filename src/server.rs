@@ -221,6 +221,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/admin/orders/:orderNumber/customer",
             patch(admin_edit_order_customer_handler),
         )
+        .route(
+            "/api/admin/orders/:orderNumber",
+            delete(admin_delete_order_handler),
+        )
         // 7. Admin Waiting Payments
         .route(
             "/api/admin/waiting-payments",
@@ -809,6 +813,31 @@ async fn admin_edit_order_customer_handler(
             )
         })?;
     Ok(Json(json!({ "success": true, "order": order })))
+}
+
+async fn admin_delete_order_handler(
+    RequireAdmin(user): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    Path(order_number): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let result = state
+        .db
+        .delete_order(&order_number, &user.username)
+        .await
+        .map_err(|e| {
+            e.into_fallback(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Pesanan belum dapat dihapus.",
+            )
+        })?;
+    Ok(Json(json!({
+        "success": true,
+        "deleted": true,
+        "order": result.get("order").cloned().unwrap_or(Value::Null),
+        "is_kasbon": result.get("is_kasbon").and_then(Value::as_bool).unwrap_or(false),
+        "remaining_kasbon": result.get("remaining_kasbon").and_then(Value::as_i64).unwrap_or(0),
+        "kasbon_record_deleted": result.get("kasbon_record_deleted").and_then(Value::as_bool).unwrap_or(false)
+    })))
 }
 
 async fn admin_export_orders_csv_handler(

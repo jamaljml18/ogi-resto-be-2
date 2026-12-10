@@ -26,7 +26,7 @@ Server REST API utama untuk aplikasi katering **Ogi Resto v6**, dibangun dengan 
 - **Kompatibilitas Penuh Fitur v5 & Data Lama**:
   - Autentikasi admin terpisah (HMAC-SHA256 24 jam) untuk portal `/ogi`.
   - Pemetaan identitas lama tertelusuri (`/api/admin/legacy-mappings`) tanpa menggabungkan nama ambigu secara otomatis.
-  - Katalog & jadwal harian, edit pesanan (*optimistic locking*), kasbon bulanan, ekspor CSV aman (*CSV Injection guard*), dan riwayat pembayaran.
+  - Katalog & jadwal harian, edit pesanan (*optimistic locking*), **hapus pesanan atomik dengan sinkronisasi otomatis Kasbon Bulanan** (`DELETE /api/admin/orders/:orderNumber`), kasbon bulanan, ekspor CSV aman (*CSV Injection guard*), dan riwayat pembayaran.
 
 ---
 
@@ -41,7 +41,8 @@ backend/
 │   ├── 011_ml_pipeline_tables.sql         # Tabel ml_model_runs, ml_customer_segments, recommendations, events
 │   ├── 012_customer_username.sql          # Kolom username & indeks unik case-insensitive
 │   ├── 013_customer_security_and_attribution.sql # RPC atomik profil/legacy mapping & atribusi pembelian terverifikasi
-│   └── 014_divisions_official_list.sql    # Penetapan 11 divisi resmi aktif (non-destruktif & idempoten)
+│   ├── 014_divisions_official_list.sql    # Penetapan 11 divisi resmi aktif (non-destruktif & idempoten)
+│   └── 015_admin_delete_order.sql         # RPC atomik hapus pesanan + sinkronisasi otomatis Kasbon Bulanan
 ├── src/
 │   ├── main.rs & lib.rs                   # Bootstrap server Axum & ekspor modul
 │   ├── server.rs                          # Seluruh routing & HTTP handler pelanggan, rekomendasi, & admin
@@ -82,7 +83,7 @@ backend/
 | --- | --- |
 | `POST /api/admin/login` | Login admin (token HMAC-SHA256). |
 | `GET/POST/PUT/DELETE /api/admin/menus`, `PUT /api/admin/menus/schedule` | CRUD menu & jadwal harian. |
-| `GET /api/admin/orders`, `PUT /api/admin/orders/:id`, `GET /api/admin/orders/csv` | Kelola pesanan, edit item/nama, ekspor CSV. |
+| `GET/PUT/PATCH/DELETE /api/admin/orders`, `/:orderNumber/items`, `/:orderNumber/customer`, `/:orderNumber`, `/export-csv` | Kelola pesanan, edit item/nama, hapus pesanan (otomatis sinkron Kasbon Bulanan), & ekspor CSV. |
 | `GET /api/admin/waiting-payments`, `POST /api/admin/waiting-payments/:id/confirm` | Konfirmasi manual / batalkan pembayaran menunggu. |
 | `GET /api/admin/kasbon`, `PUT /api/admin/kasbon/payment`, `GET /api/admin/kasbon/csv` | Matriks kasbon bulanan & pelunasan. |
 | `GET/POST /api/admin/divisions` | Kelola daftar divisi resmi. |
@@ -111,7 +112,7 @@ Salin `.env.example` menjadi `.env`:
 
 ## 5. Migrasi Database, Menjalankan, & Pengujian
 
-Jalankan migrasi `009`, `010`, `011`, `012`, `013`, dan `014` secara berurutan pada **Supabase SQL Editor** setelah backup database. Agar tombol **Hubungkan Google** di halaman Ubah Profil aktif, nyalakan toggle **Enable Manual Linking** di **Supabase Dashboard → Authentication → Settings / Sign In**.
+Jalankan migrasi `009`, `010`, `011`, `012`, `013`, `014`, dan `015` secara berurutan pada **Supabase SQL Editor** setelah backup database. Agar tombol **Hubungkan Google** di halaman Ubah Profil aktif, nyalakan toggle **Enable Manual Linking** di **Supabase Dashboard → Authentication → Settings / Sign In**.
 
 ```powershell
 # Development (http://localhost:5000)

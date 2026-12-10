@@ -73,11 +73,26 @@ flowchart TD
   - *Belum Cukup Data* (4 pelanggan baru tanpa transaksi valid)
 
 ### B. Evaluasi Rekomendasi Berbasis Waktu (`cutoff_date = 2026-11-21`, 228 train / 64 test, K = 5)
-| Model | Evaluated Customers | Recall@5 | Precision@5 | Coverage@5 |
-| --- | --- | --- | --- | --- |
-| **Popularity Baseline** | 22 | `0.4318` | `0.3273` | `0.2941` |
-| **Item-Based CF (Cosine)** | 22 | `1.0000` | `0.7455` | `0.9412` |
-| **Implicit ALS (Pembanding)** | 22 | `1.0000` | `0.7455` | `0.9412` |
+| Model | Pelanggan Uji | Recall@5 | Precision@5 | Coverage@5 | NDCG@5 |
+| --- | --- | --- | --- | --- | --- |
+| **Popularity Baseline** | 22 | `0.4318` | `0.3273` | `0.2941` | `0.4493` |
+| **Item-Based CF (Cosine)** | 22 | `1.0000` | `0.7455` | `0.9412` | `0.9859` |
+| **Implicit ALS (`implicit_als`)** | 22 | `1.0000` | `0.7455` | `0.9412` | `0.9806` |
+
+Evaluasi sintetis ini mencakup 22 pelanggan uji dengan paket selera tetap berisi empat menu, sementara evaluasi meminta lima rekomendasi; kondisi tersebut membuat Recall@5 sempurna lebih mudah dicapai. Kesamaan metrik agregat tidak berarti prediksi identik: himpunan top-5 sama pada 9 dari 22 pelanggan, tetapi urutan top-5 tidak sama untuk satu pun pelanggan uji.
+
+Seed tetap mendukung reproduksibilitas; keterbatasannya terletak pada pola data yang sederhana dan stabil. Hasil ini merupakan sanity check pipeline, bukan bukti performa produksi, kesetaraan algoritma, atau signifikansi keunggulan model. `repeat_boost` hanya digunakan Item-Based CF, bukan ALS; pengaruhnya belum diukur melalui eksperimen ablasi.
+
+NDCG@5 membedakan kualitas urutan pada eksperimen ini: Item-CF `0.9859` dan ALS `0.9806`. Selisih tersebut belum membuktikan keunggulan pada data nyata.
+
+- **Recall@K:** proporsi menu relevan periode test yang tercakup dalam top-K, dirata-ratakan per pelanggan.
+- **Precision@K:** jumlah menu relevan unik yang direkomendasikan dibagi jumlah prediksi yang dikembalikan (maksimal K), lalu dirata-ratakan per pelanggan. Jika model mengembalikan kurang dari K item, penyebut mengikuti jumlah tersebut; prediksi kosong bernilai nol.
+- **Coverage@K:** jumlah menu unik yang direkomendasikan kepada seluruh pelanggan uji dibagi ukuran katalog makanan aktif.
+- **NDCG@K:** kualitas urutan dengan relevansi biner dari pembelian periode test. DCG menjumlahkan `rel_i / log2(i + 1)` untuk posisi mulai 1; IDCG menempatkan `min(K, jumlah menu relevan)` menu relevan di urutan teratas. Nilai pelanggan dirata-ratakan lalu dibulatkan empat desimal. Menu duplikat tetap menempati posisi aslinya dan hanya kemunculan pertama yang memperoleh kredit. Prediksi kosong bernilai nol; pelanggan tanpa ground truth relevan dikecualikan dari seluruh rata-rata per pelanggan.
+
+Ground truth berasal dari pembelian dalam periode test, bukan label klik atau bukti kausal. NDCG tidak membuktikan peningkatan klik atau penjualan. Evaluasi juga menggunakan status aktif menu saat ini, karena histori ketersediaan harian belum tersimpan.
+
+Output `evaluation.top_k_comparison.item_cf_vs_implicit_als` menyimpan `evaluated_customers`, `identical_sets`, dan `identical_rankings` pada pelanggan, cutoff, katalog, dan K yang sama, tanpa mencantumkan ID pelanggan.
 
 ### Cara Mereproduksi Eksperimen
 ```powershell
